@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 
 from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, EDIT_LEVEL_FILENAME
-from .geometry import has_target_spec, in_bounds
+from .geometry import has_target_spec, in_bounds, is_coord, is_valid_grid_spec, parse_grid_dims, to_coord
+from .level_schema import CONDITION_CHECKS, LEVEL_TYPES
 from .paths import ensure_external_level_dir, get_level_file_path
 
 
@@ -22,49 +23,62 @@ def create_template(filename: str | Path | None = None) -> bool:
     template = """{
   "name": "Full Example",
   "type": "condition",
-  "grid": [10, 11],
+  "grid": {"cols": 10, "rows": 11},
   "start": [0, 0],
   "conditions": [
     {"check": "total_steps", "count": 136, "operator": ">="},
 
-    {"check": "no_revisit", "except": [
-      [0,1], [0,2], [5,4], [6,4], [2,6], [2,7], [5,5], [4,7], [4,8], [5,7], [5,8]
-    ]},
-    {"check": "order", "cells": [[0,2], [4,0], [7,2], [7,1], [6,1], [6,2]]},
+    {
+      "check": "no_revisit",
+      "except_cells": {
+        "individual_cells": [
+          [0,1], [0,2], [5,4], [6,4], [2,6], [2,7], [5,5], [4,7], [4,8], [5,7], [5,8]
+        ]
+      }
+    },
+    {"check": "order", "cells": {"individual_cells": [[0,2], [4,0], [7,2], [7,1], [6,1], [6,2]]}},
 
-    {"check": "visit", "cells": [[8,1], [3,5], [4,5]], "count": 0, "operator": "=="},
-    {"check": "visit", "cells": [[5,4]], "count": 8, "operator": "=="},
-    {"check": "visit", "cells": [[6,4]], "count": 7, "operator": "=="},
-    {"check": "visit", "cells": [[5,5]], "count": 2, "operator": "=="},
-    {"check": "visit", "cells": [[2,6], [2,7]], "count": 2, "operator": "=="},
-    {"check": "visit", "cells": [[4,7], [4,8], [5,7], [5,8]], "count": 5, "operator": "=="},
+    {"check": "visit", "cells": {"individual_cells": [[8,1], [3,5], [4,5]]}, "count": 0, "operator": "=="},
+    {"check": "visit", "cells": {"individual_cells": [[5,4]]}, "count": 8, "operator": "=="},
+    {"check": "visit", "cells": {"individual_cells": [[6,4]]}, "count": 7, "operator": "=="},
+    {"check": "visit", "cells": {"individual_cells": [[5,5]]}, "count": 2, "operator": "=="},
+    {"check": "visit", "cells": {"individual_cells": [[2,6], [2,7]]}, "count": 2, "operator": "=="},
+    {"check": "visit", "cells": {"individual_cells": [[4,7], [4,8], [5,7], [5,8]]}, "count": 5, "operator": "=="},
 
-    {"check": "visit", "cells": [[9,10]]},
-    {"check": "visit", "cells": [[2,8]], "count": 1, "operator": "=="},
+    {"check": "visit", "cells": {"individual_cells": [[9,10]]}},
+    {"check": "visit", "cells": {"individual_cells": [[2,8]]}, "count": 1, "operator": "=="},
 
-    {"check": "consecutive", "cells": [[0,1], [0,2]], "count": 3}
+    {"check": "consecutive", "cells": {"individual_cells": [[0,1], [0,2]]}, "count": 3}
   ],
 
   "movable": [
-    {"range": [[2, 8], [3, 8]], "blocked": "u", "connected": true}
+    {
+      "cells": {"area": {"from": [2, 8], "to": [3, 8]}},
+      "blocked_push_from": ["up"],
+      "connected": true
+    }
   ],
 
   "walls": [
-    {"cells": [[4,0], [4,1], [4,2]], "sides": "r", "type": "both"}
+    {
+      "cells": {"individual_cells": [[4,0], [4,1], [4,2]]},
+      "sides": ["right"],
+      "blocks": "both"
+    }
   ],
 
   "poison": [
-    {"range": [[0,5], [9,10]], "mode": "perimeter", "sides": "ldr", "type": "both"},
+    {"cells": {"area": {"from": [0,5], "to": [9,10]}}, "mode": "perimeter", "sides": ["left", "down", "right"], "blocks": "both"},
 
-    {"range": [[5,5], [9,7]],  "sides": "dr", "type": "outer"},
-    {"range": [[5,8], [9,10]], "sides": "dl", "type": "outer"},
-    {"range": [[0,8], [4,10]], "sides": "ul", "type": "outer"},
-    {"range": [[0,5], [4,7]],  "sides": "ur", "type": "outer"},
+    {"cells": {"area": {"from": [5,5], "to": [9,7]}},  "sides": ["down", "right"], "blocks": "entry_only"},
+    {"cells": {"area": {"from": [5,8], "to": [9,10]}}, "sides": ["down", "left"],  "blocks": "entry_only"},
+    {"cells": {"area": {"from": [0,8], "to": [4,10]}}, "sides": ["up", "left"],    "blocks": "entry_only"},
+    {"cells": {"area": {"from": [0,5], "to": [4,7]}},  "sides": ["up", "right"],   "blocks": "entry_only"},
 
-    {"cells": [[0,2], [1,2], [3,2], [4,2]], "sides": "d", "type": "both"},
-    {"cell": [2,2], "sides": "d", "type": "outer"},
+    {"cells": {"individual_cells": [[0,2], [1,2], [3,2], [4,2]]}, "sides": ["down"], "blocks": "both"},
+    {"cells": {"individual_cells": [[2,2]]}, "sides": ["down"], "blocks": "entry_only"},
 
-    {"range": [[5,5], [9,5]], "sides": "u", "type": "inner"}
+    {"cells": {"area": {"from": [5,5], "to": [9,5]}}, "sides": ["up"], "blocks": "exit_only"}
   ],
 
   "hint": ""
@@ -92,8 +106,13 @@ def load_edit_level(filename: str | Path | None = None) -> list[dict] | None:
                 return None
 
         with open(target_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            raw_content = f.read().strip()
 
+        if not raw_content:
+            print(f"[EDITOR] File is empty: {target_path}")
+            return None
+
+        data = json.loads(raw_content)
         if isinstance(data, dict):
             data = [data]
 
@@ -109,34 +128,51 @@ def load_edit_level(filename: str | Path | None = None) -> list[dict] | None:
         return None
 
 
-def validate_level(level_data: dict) -> bool:
-    """Run basic structural validation on a raw level dict."""
+def collect_validation_messages(level_data: dict) -> tuple[list[str], list[str]]:
+    """Return (errors, warnings) for a raw level dict."""
     errors: list[str] = []
     warnings: list[str] = []
-    has_layout = "layout" in level_data
+    has_layout = "layout" in level_data and bool(level_data["layout"])
 
-    if "start" not in level_data and not has_layout:
-        errors.append("Missing required field 'start'")
+    if not has_layout:
+        if "start" not in level_data or not is_coord(level_data["start"]):
+            errors.append("Missing or invalid required field 'start' (expected [x, y] integers)")
 
-    if "grid" not in level_data and not has_layout:
-        warnings.append(
-            f"Missing 'grid', defaulting to {DEFAULT_GRID_COLS}x{DEFAULT_GRID_ROWS}"
-        )
+        if "grid" not in level_data:
+            warnings.append(
+                f"Missing 'grid', defaulting to {DEFAULT_GRID_COLS}x{DEFAULT_GRID_ROWS}"
+            )
+        elif not is_valid_grid_spec(level_data["grid"]):
+            errors.append("Field 'grid' must contain positive integer cols and rows")
 
-    level_type = level_data.get("type", "sequence")
-    if level_type == "sequence":
-        if "ans" not in level_data:
-            errors.append("Field 'ans' is required for type='sequence'")
+    level_type = level_data.get("type")
+    if not level_type:
+        errors.append("Missing required field 'type' ('condition' or 'sequence')")
+    elif level_type == "sequence":
+        if not level_data.get("ans"):
+            errors.append("Non-empty 'ans' is required for type='sequence'")
     elif level_type == "condition":
         if "conditions" not in level_data and not has_layout:
             errors.append("Field 'conditions' is required for type='condition'")
-    else:
+    elif level_type not in LEVEL_TYPES:
         warnings.append(f"Unknown level type: {level_type}")
 
-    if "start" in level_data and "grid" in level_data:
-        gx, gy = level_data["grid"]
-        if not in_bounds(level_data["start"], gx, gy):
-            errors.append(f"start {level_data['start']} is outside grid {level_data['grid']}")
+    if not has_layout and is_coord(level_data.get("start")) and is_valid_grid_spec(level_data.get("grid")):
+        gx, gy = parse_grid_dims(level_data["grid"])
+        sx, sy = to_coord(level_data["start"])
+        if not in_bounds((sx, sy), gx, gy):
+            errors.append(f"start {[sx, sy]} is outside grid {(gx, gy)}")
+
+    if "conditions" in level_data:
+        for i, cond in enumerate(level_data["conditions"]):
+            if not isinstance(cond, dict):
+                errors.append(f"conditions[{i}] must be an object")
+                continue
+            check = cond.get("check")
+            if not check:
+                errors.append(f"conditions[{i}] is missing 'check'")
+            elif check not in CONDITION_CHECKS:
+                warnings.append(f"conditions[{i}] has unknown check '{check}'")
 
     if "movable" in level_data:
         for i, item in enumerate(level_data["movable"]):
@@ -144,7 +180,14 @@ def validate_level(level_data: dict) -> bool:
                 errors.append(f"movable[{i}] must be a JSON object")
                 continue
             if not has_target_spec(item):
-                errors.append(f"movable[{i}] is missing target coordinates (cell/cells/range/ranges)")
+                errors.append(f"movable[{i}] is missing target cells (e.g., 'cells')")
+
+    return errors, warnings
+
+
+def validate_level(level_data: dict) -> bool:
+    """Run structural validation on a raw level dict and log results."""
+    errors, warnings = collect_validation_messages(level_data)
 
     if errors:
         print("[EDITOR] ERRORS:")
@@ -199,6 +242,7 @@ def print_editor_help() -> None:
 ║                         EDITOR MODE                          ║
 ╠══════════════════════════════════════════════════════════════╣
 ║  Enter    - Reload level from level_files/edit_user_level.json
+║  F2       - Open Visual Level Editor window                  ║
 ║  R        - Soft reset player & boxes (Shift+R = full reset) ║
 ║  Z        - Undo last move                                   ║
 ║  S        - Save manual state                                ║

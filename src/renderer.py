@@ -6,6 +6,7 @@ import pygame
 
 from .config import (
     COLOR_AVOID_STEP,
+    COLOR_BG,
     COLOR_BLOCKED_MARK,
     COLOR_CONDITION_HINT,
     COLOR_DEV_COORDS,
@@ -22,6 +23,7 @@ from .config import (
     COLOR_PANEL_BG,
     COLOR_PLAYER,
     COLOR_PLAYER_DIM_BORDER,
+    COLOR_POISON,
     COLOR_REQUIRE_STEP,
     COLOR_REQUIREMENT,
     COLOR_REQUIREMENT_AVOID,
@@ -31,6 +33,7 @@ from .config import (
     COLOR_REQUIREMENT_VISIT,
     COLOR_TARGET,
     COLOR_TEXT,
+    COLOR_WALL,
     GRID_PADDING_RATIO,
     SCREEN_FILL_RATIO,
     SIDE_PANEL_WIDTH,
@@ -55,8 +58,16 @@ class GridLayout:
     window_h: int
 
 
+def ensure_font_init() -> None:
+    """Ensure pygame.font is initialized (supports offscreen rendering without display)."""
+    if not pygame.font.get_init():
+        pygame.font.init()
+
+
 def compute_grid_layout(cols: int, rows: int, screen_w: int, screen_h: int) -> GridLayout:
     """Calculate responsive cell size and window dimensions for a given grid."""
+    cols = max(1, cols)
+    rows = max(1, rows)
     available_w = (screen_w * SCREEN_FILL_RATIO) - SIDE_PANEL_WIDTH
     max_h = screen_h * SCREEN_FILL_RATIO
     cell_size = max(1, int(min(available_w // cols, max_h // rows)))
@@ -79,6 +90,38 @@ def compute_grid_layout(cols: int, rows: int, screen_w: int, screen_h: int) -> G
     )
 
 
+def compute_preview_layout(
+    cols: int,
+    rows: int,
+    container_w: int,
+    container_h: int,
+    panel_width: int = 0,
+) -> GridLayout:
+    """Calculate a centered GridLayout fitted inside a fixed-size preview viewport."""
+    cols = max(1, cols)
+    rows = max(1, rows)
+    avail_w = max(40, container_w - panel_width)
+    avail_h = max(40, container_h)
+    pad_x = max(8, int(avail_w * GRID_PADDING_RATIO))
+    pad_y = max(8, int(avail_h * GRID_PADDING_RATIO))
+    cell_size = max(4, min((avail_w - 2 * pad_x) // cols, (avail_h - 2 * pad_y) // rows))
+    grid_w = cell_size * cols
+    grid_h = cell_size * rows
+    offset_x = max(0, (avail_w - grid_w) // 2)
+    offset_y = max(0, (avail_h - grid_h) // 2)
+    return GridLayout(
+        grid_cols=cols,
+        grid_rows=rows,
+        cell_size=cell_size,
+        grid_w=grid_w,
+        grid_h=grid_h,
+        offset_x=offset_x,
+        offset_y=offset_y,
+        window_w=container_w,
+        window_h=container_h,
+    )
+
+
 def dim_color(color: tuple[int, ...], factor: float = 0.4) -> tuple[int, int, int]:
     """Scale an RGB color's brightness while preserving hue."""
     r, g, b = color[:3]
@@ -91,6 +134,7 @@ def dim_color(color: tuple[int, ...], factor: float = 0.4) -> tuple[int, int, in
 
 def get_font(size: int, bold: bool = False) -> pygame.font.Font:
     """Return a cached Pygame font matching size and boldness."""
+    ensure_font_init()
     key = (size, bold)
     if key not in _font_cache:
         font_names = ["Arial", "Segoe UI", "Tahoma", "DejaVu Sans", "Liberation Sans"]
@@ -240,7 +284,7 @@ def draw_step_numbers(surface: pygame.Surface, path_positions: list[tuple[int, i
 
 def draw_movable_objects(surface: pygame.Surface, manager, cell_size: int, dim: bool = False) -> None:
     """Render all movable boxes, group links, and directional push locks."""
-    if manager.is_empty():
+    if manager is None or manager.is_empty():
         return
 
     factor = 0.4 if dim else 1.0
@@ -332,10 +376,23 @@ def draw_player(surface: pygame.Surface, player_pos, cell_size: int, dim: bool =
         pygame.draw.circle(surface, COLOR_PLAYER_DIM_BORDER, (px, py), radius, 1)
 
 
+def draw_start_pos(surface: pygame.Surface, start_pos, cell_size: int, dim: bool = False) -> None:
+    """Draw a start position marker circle (half the radius of the player circle)."""
+    if not start_pos:
+        return
+    px = start_pos[0] * cell_size + cell_size // 2
+    py = start_pos[1] * cell_size + cell_size // 2
+    radius = max(2, int(cell_size * 0.2))
+    color = dim_color(COLOR_PLAYER, 0.4) if dim else COLOR_PLAYER
+    pygame.draw.circle(surface, color, (px, py), radius)
+    if dim:
+        pygame.draw.circle(surface, COLOR_PLAYER_DIM_BORDER, (px, py), radius, 1)
+
+
 def draw_requirements(surface: pygame.Surface, requirements: dict, cell_size: int) -> None:
     """Draw per-cell condition requirement icons and badges."""
-    mini = cell_size // 3
-    font_size_base = int(mini * 0.65)
+    mini = max(6, cell_size // 3)
+    font_size_base = max(8, int(mini * 0.65))
 
     colors = {
         "avoid": COLOR_REQUIREMENT_AVOID,
@@ -357,22 +414,22 @@ def draw_requirements(surface: pygame.Surface, requirements: dict, cell_size: in
             col, row = i % 3, i // 3
             cx = base_x + col * mini + mini // 2
             cy = base_y + row * mini + mini // 2
-            r = int(mini * 0.4)
+            r = max(2, int(mini * 0.4))
             color = colors.get(req_type, COLOR_REQUIREMENT_DEFAULT)
 
             if req_type == "avoid":
-                off = int(r * 0.8)
+                off = max(2, int(r * 0.8))
                 pygame.draw.line(surface, color, (cx - off, cy - off), (cx + off, cy + off), 2)
                 pygame.draw.line(surface, color, (cx + off, cy - off), (cx - off, cy + off), 2)
             elif req_type == "end":
                 pygame.draw.circle(surface, color, (cx, cy), r, 1)
-                pygame.draw.circle(surface, color, (cx, cy), r // 2)
+                pygame.draw.circle(surface, color, (cx, cy), max(1, r // 2))
             elif req_type == "visit":
                 pygame.draw.circle(surface, color, (cx, cy), r)
             elif req_type == "consecutive":
                 arc_rect = pygame.Rect(cx - r, cy - r, r * 2, r * 2)
                 pygame.draw.arc(surface, color, arc_rect, 0.5, 5.8, 2)
-                font = get_font(int(mini * 0.6), bold=True)
+                font = get_font(max(7, int(mini * 0.6)), bold=True)
                 ts = font.render(text.replace("⟳", ""), True, color)
                 surface.blit(ts, ts.get_rect(center=(cx, cy)))
             else:
@@ -388,7 +445,7 @@ def draw_requirements(surface: pygame.Surface, requirements: dict, cell_size: in
                 elif req_type == "order":
                     pygame.draw.circle(surface, color, (cx, cy), r, 1)
 
-                current_font_size = int(mini * 0.45) if len(display_text) > 2 else font_size_base
+                current_font_size = max(7, int(mini * 0.45)) if len(display_text) > 2 else font_size_base
                 font = get_font(current_font_size, bold=True)
                 ts = font.render(display_text, True, color)
                 surface.blit(ts, ts.get_rect(center=(cx, cy)))
@@ -414,10 +471,11 @@ def draw_global_requirements(
     global_reqs: list[dict],
     font: pygame.font.Font,
     panel_x_start: int,
+    panel_width: int = SIDE_PANEL_WIDTH,
 ) -> None:
     """Draw global level constraints in the right side panel."""
     y = 10
-    max_width = SIDE_PANEL_WIDTH - 30
+    max_width = max(40, panel_width - 30)
     line_spacing = 4
     block_spacing = 12
 
@@ -437,7 +495,7 @@ def draw_global_requirements(
         lines = wrap_text(text, font, max_width)
         total_height = sum(font.get_height() for _ in lines) + line_spacing * (len(lines) - 1)
 
-        bg_rect = pygame.Rect(panel_x_start + 5, y - 3, SIDE_PANEL_WIDTH - 10, total_height + 10)
+        bg_rect = pygame.Rect(panel_x_start + 5, y - 3, max(20, panel_width - 10), total_height + 10)
         pygame.draw.rect(surface, COLOR_PANEL_BG, bg_rect)
         pygame.draw.rect(surface, color, bg_rect, 1)
 
@@ -450,14 +508,19 @@ def draw_global_requirements(
         y += total_height + block_spacing
 
 
-def draw_editor_indicator(surface: pygame.Surface, panel_x_start: int, panel_height: int) -> None:
+def draw_editor_indicator(
+    surface: pygame.Surface,
+    panel_x_start: int,
+    panel_height: int,
+    panel_width: int = SIDE_PANEL_WIDTH,
+) -> None:
     """Draw the editor mode badge in the bottom-right side panel."""
     font = get_font(14, bold=True)
     hint_font = get_font(11, bold=False)
 
     x = panel_x_start + 10
     y = panel_height - 60
-    bg_rect = pygame.Rect(panel_x_start + 5, y - 5, SIDE_PANEL_WIDTH - 10, 50)
+    bg_rect = pygame.Rect(panel_x_start + 5, y - 5, max(20, panel_width - 10), 50)
 
     pygame.draw.rect(surface, COLOR_EDITOR_BG, bg_rect)
     pygame.draw.rect(surface, COLOR_EDITOR_MODE, bg_rect, 2)
@@ -466,3 +529,81 @@ def draw_editor_indicator(surface: pygame.Surface, panel_x_start: int, panel_hei
     hint = hint_font.render("Enter - reload level", True, COLOR_EDITOR_HINT)
     surface.blit(title, (x, y))
     surface.blit(hint, (x, y + 22))
+
+
+def render_level_to_surface(
+    target_surface: pygame.Surface,
+    game_surface: pygame.Surface,
+    layout: GridLayout,
+    *,
+    condition_cells: list,
+    target_grid_pos: tuple[int, int] | None,
+    walls_data,
+    poison_data,
+    movable_manager,
+    player_pos=None,
+    start_pos=None,
+    path_positions: list[tuple[int, int]] | None = None,
+    show_requirements: bool = True,
+    level_requirements: dict | None = None,
+    global_requirements: list[dict] | None = None,
+    show_dev_coords: bool = False,
+    editor_mode: bool = False,
+    panel_width: int = SIDE_PANEL_WIDTH,
+) -> None:
+    """Render an entire level frame onto target_surface (shared by game and visual preview)."""
+    target_surface.fill(COLOR_BG)
+    game_surface.fill(COLOR_BG)
+
+    is_preview = show_requirements and bool(level_requirements or global_requirements)
+
+    draw_condition_hints(game_surface, condition_cells, layout.cell_size)
+    draw_target_cell(game_surface, target_grid_pos, layout.cell_size)
+    draw_grid(game_surface, layout.grid_w, layout.grid_h, layout.cell_size)
+    draw_barriers(game_surface, walls_data, COLOR_WALL, layout.cell_size)
+    draw_barriers(game_surface, poison_data, COLOR_POISON, layout.cell_size)
+
+    if path_positions and not is_preview:
+        draw_step_numbers(game_surface, path_positions, layout.cell_size)
+
+    draw_movable_objects(game_surface, movable_manager, layout.cell_size, dim=is_preview)
+
+    if player_pos is not None:
+        draw_player(game_surface, player_pos, layout.cell_size, dim=is_preview)
+    elif start_pos is not None:
+        draw_start_pos(game_surface, start_pos, layout.cell_size, dim=is_preview)
+
+    if show_requirements and level_requirements:
+        draw_requirements(game_surface, level_requirements, layout.cell_size)
+
+    if show_dev_coords:
+        draw_dev_coords(game_surface, layout.grid_cols, layout.grid_rows, layout.cell_size)
+
+    target_surface.blit(game_surface, (layout.offset_x, layout.offset_y))
+
+    if show_requirements and global_requirements and panel_width > 0:
+        req_font = get_font(max(11, layout.cell_size // 4), bold=True)
+        draw_global_requirements(
+            target_surface,
+            global_requirements,
+            req_font,
+            layout.window_w - panel_width,
+            panel_width=panel_width,
+        )
+
+    if editor_mode and panel_width > 0:
+        draw_editor_indicator(
+            target_surface,
+            layout.window_w - panel_width,
+            layout.window_h,
+            panel_width=panel_width,
+        )
+
+
+def surface_to_ppm_bytes(surface: pygame.Surface) -> bytes:
+    """Convert a Pygame surface into binary PPM (P6) bytes for Tkinter PhotoImage."""
+    w, h = surface.get_size()
+    to_bytes = getattr(pygame.image, "tobytes", None) or pygame.image.tostring
+    rgb_bytes = to_bytes(surface, "RGB")
+    header = f"P6\n{w} {h}\n255\n".encode("ascii")
+    return header + rgb_bytes

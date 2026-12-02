@@ -1,26 +1,7 @@
 """Victory condition evaluation, step expressions, sequence checks, and UI requirement extraction."""
 
-from .geometry import MOVE_ARROWS, normalize_moves, resolve_named_cells
-
-OPERATORS = {
-    "==": lambda a, b: a == b,
-    ">=": lambda a, b: a >= b,
-    "<=": lambda a, b: a <= b,
-    ">": lambda a, b: a > b,
-    "<": lambda a, b: a < b,
-    "!=": lambda a, b: a != b,
-    "=": lambda a, b: a == b,
-}
-
-OP_SYMBOLS = {
-    "==": "=",
-    "=": "=",
-    ">=": "≥",
-    "<=": "≤",
-    ">": ">",
-    "<": "<",
-    "!=": "≠",
-}
+from .geometry import MOVE_ARROWS, normalize_moves, resolve_cell_selector
+from .level_schema import OP_SYMBOLS, OPERATORS, SEQUENCE_MODE_SYMBOLS
 
 
 def is_prime(n: int) -> bool:
@@ -47,67 +28,86 @@ def eval_step_expr(expr: str, step: int) -> bool:
     if expr.startswith("!"):
         return not eval_step_expr(expr[1:], step)
 
-    if expr == "even":
-        return step % 2 == 0
-    if expr == "odd":
-        return step % 2 == 1
-    if expr == "prime":
-        return is_prime(step)
-    if expr.startswith("div:"):
-        return step % int(expr.split(":")[1]) == 0
-    if expr.startswith("mod:"):
-        parts = expr.split(":")
-        return step % int(parts[1]) == int(parts[2])
-    if expr.startswith("range:"):
-        parts = expr.split(":")
-        return int(parts[1]) <= step <= int(parts[2])
-    if expr.startswith("gt:"):
-        return step > int(expr.split(":")[1])
-    if expr.startswith("lt:"):
-        return step < int(expr.split(":")[1])
-    if expr.startswith("gte:"):
-        return step >= int(expr.split(":")[1])
-    if expr.startswith("lte:"):
-        return step <= int(expr.split(":")[1])
+    try:
+        if expr == "even":
+            return step % 2 == 0
+        if expr == "odd":
+            return step % 2 == 1
+        if expr == "prime":
+            return is_prime(step)
+        if expr.startswith("div:"):
+            return step % int(expr.split(":")[1]) == 0
+        if expr.startswith("mod:"):
+            parts = expr.split(":")
+            return step % int(parts[1]) == int(parts[2])
+        if expr.startswith("range:"):
+            parts = expr.split(":")
+            return int(parts[1]) <= step <= int(parts[2])
+        if expr.startswith("gt:"):
+            return step > int(expr.split(":")[1])
+        if expr.startswith("lt:"):
+            return step < int(expr.split(":")[1])
+        if expr.startswith("gte:"):
+            return step >= int(expr.split(":")[1])
+        if expr.startswith("lte:"):
+            return step <= int(expr.split(":")[1])
+    except (ValueError, IndexError, ZeroDivisionError):
+        return False
     return False
+
+
+def _parse_step_range(raw_range) -> tuple[int, int] | None:
+    """Parse step_range from [start, end] or {'from': start, 'to': end}."""
+    if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+        if raw_range[0] is not None and raw_range[1] is not None:
+            return (int(raw_range[0]), int(raw_range[1]))
+    elif isinstance(raw_range, dict):
+        s, e = raw_range.get("from"), raw_range.get("to")
+        if s is not None and e is not None:
+            return (int(s), int(e))
+    return None
 
 
 def parse_steps(condition: dict, max_steps: int = 500) -> set[int]:
     """Expand step specifications inside an 'at_steps' condition into a set of step indices."""
     result: set[int] = set()
-    if "step_expr" in condition:
+    if condition.get("step_expr"):
         expr = condition["step_expr"]
         for step in range(max_steps):
             if eval_step_expr(expr, step):
                 result.add(step)
         return result
-    if "step" in condition:
-        result.add(condition["step"])
-    if "steps" in condition:
-        result.update(condition["steps"])
-    if "step_range" in condition:
-        start, end = condition["step_range"]
-        result.update(range(start, end + 1))
+    if condition.get("step") is not None:
+        result.add(int(condition["step"]))
+    if condition.get("steps"):
+        result.update(int(s) for s in condition["steps"] if s is not None)
+    if condition.get("step_range") is not None:
+        parsed_range = _parse_step_range(condition["step_range"])
+        if parsed_range:
+            start, end = parsed_range
+            result.update(range(start, end + 1))
     return result
 
 
 def format_steps(condition: dict) -> str:
     """Format step requirements into a compact display label."""
-    if "step_expr" in condition:
+    if condition.get("step_expr"):
         expr = condition["step_expr"]
         for old, new in (("even", "2n"), ("odd", "2n+1"), ("prime", "P")):
             expr = expr.replace(old, new)
         return expr.replace("div:", "÷").replace("range:", "")
 
     parts = []
-    if "step" in condition:
+    if condition.get("step") is not None:
         parts.append(str(condition["step"]))
-    if "steps" in condition:
-        steps = condition["steps"]
-        parts.append(",".join(map(str, steps)) if len(steps) <= 3 else f"{min(steps)}..{max(steps)}")
-    if "step_range" in condition:
-        start, end = condition["step_range"]
-        parts.append(f"{start}-{end}")
+    if condition.get("steps"):
+        steps = [s for s in condition["steps"] if s is not None]
+        if steps:
+            parts.append(",".join(map(str, steps)) if len(steps) <= 3 else f"{min(steps)}..{max(steps)}")
+    if condition.get("step_range") is not None:
+        parsed_range = _parse_step_range(condition["step_range"])
+        if parsed_range:
+            parts.append(f"{parsed_range[0]}-{parsed_range[1]}")
     return ",".join(parts) if parts else "?"
 
 
@@ -129,10 +129,12 @@ def count_sequence_occurrences(history: list[str], seq: list[str], overlapping: 
 
 def check_sequence_condition(cond: dict, player_history: list[str]) -> bool:
     """Evaluate a 'sequence' condition against the player's move history."""
-    mode = cond.get("mode", "contains")
-    overlapping = cond.get("overlapping", False)
-    count_target = cond.get("count", 1)
-    operator = cond.get("operator", ">=")
+    mode = cond.get("mode", "contains") or "contains"
+    overlapping = bool(cond.get("overlapping", False))
+    count_target = cond.get("count")
+    if count_target is None:
+        count_target = 1
+    operator = cond.get("operator") or ">="
     min_count = cond.get("min", None)
     max_count = cond.get("max", None)
 
@@ -164,29 +166,24 @@ def check_sequence_condition(cond: dict, player_history: list[str]) -> bool:
         op_func = OPERATORS.get(operator, OPERATORS[">="])
         return op_func(actual_count, count_target)
 
-    if "any" in cond:
+    if cond.get("any"):
         return any(check_single_sequence(s) for s in cond["any"])
-    if "all" in cond:
+    if cond.get("all"):
         return all(check_single_sequence(s) for s in cond["all"])
     return check_single_sequence(cond.get("moves", ""))
 
 
 def format_sequence_requirement(cond: dict) -> str:
     """Format a sequence condition into a compact side-panel string."""
-    mode = cond.get("mode", "contains")
-    count = cond.get("count", 1)
-    operator = cond.get("operator", ">=")
+    mode = cond.get("mode", "contains") or "contains"
+    count = cond.get("count")
+    if count is None:
+        count = 1
+    operator = cond.get("operator") or ">="
     min_c = cond.get("min", None)
     max_c = cond.get("max", None)
 
-    mode_symbols = {
-        "contains": "∋",
-        "exact": "≡",
-        "starts_with": "⇒",
-        "ends_with": "⇐",
-        "not_contains": "∌",
-    }
-    symbol = mode_symbols.get(mode, "")
+    symbol = SEQUENCE_MODE_SYMBOLS.get(mode, "")
 
     def format_moves(moves_spec) -> str:
         return "".join(MOVE_ARROWS.get(m, m) for m in normalize_moves(moves_spec))
@@ -207,14 +204,25 @@ def format_sequence_requirement(cond: dict) -> str:
 
     suffix = format_count_suffix()
 
-    if "any" in cond:
+    if cond.get("any"):
         seqs = [format_moves(s) for s in cond["any"]]
         return f"{symbol}({'/'.join(seqs)}){suffix}"
-    if "all" in cond:
+    if cond.get("all"):
         seqs = [format_moves(s) for s in cond["all"]]
         return f"{symbol}[{'&'.join(seqs)}]{suffix}"
     seq = format_moves(cond.get("moves", ""))
     return f"{symbol}{seq}{suffix}"
+
+
+def _resolve_condition_cells(cond: dict, cols: int, rows: int) -> list[tuple[int, int]]:
+    """Resolve target cells from a condition supporting both new dict and legacy forms."""
+    return resolve_cell_selector(cond.get("cells"), cols, rows)
+
+
+def _resolve_no_revisit_exceptions(cond: dict, cols: int, rows: int) -> list[tuple[int, int]]:
+    """Resolve cells allowed to be revisited ('except_cells' or legacy 'except')."""
+    spec = cond.get("except_cells") if "except_cells" in cond else cond.get("except")
+    return resolve_cell_selector(spec, cols, rows)
 
 
 def check_condition(
@@ -227,11 +235,11 @@ def check_condition(
 ) -> bool:
     """Evaluate a single victory condition."""
     check = cond.get("check", "")
-    cells = resolve_named_cells(cond.get("cells", []), cols, rows)
-    match = cond.get("match", "all")
+    cells = _resolve_condition_cells(cond, cols, rows)
+    match = cond.get("match") or "all"
 
     if check == "group":
-        logic = cond.get("logic", "AND").upper()
+        logic = (cond.get("logic") or "AND").upper()
         items = cond.get("items", [])
         results = [
             check_condition(item, path, player_pos, cols, rows, player_history)
@@ -257,25 +265,28 @@ def check_condition(
         for pos in path:
             visit_counts[pos] = visit_counts.get(pos, 0) + 1
 
-        if "min" in cond or "max" in cond:
-            min_c = cond.get("min", 0)
-            max_c = cond.get("max", 999999)
+        if cond.get("min") is not None or cond.get("max") is not None:
+            min_c = cond.get("min") if cond.get("min") is not None else 0
+            max_c = cond.get("max") if cond.get("max") is not None else 999999
             if match == "any":
                 return any(min_c <= visit_counts.get(c, 0) <= max_c for c in cells)
             return all(min_c <= visit_counts.get(c, 0) <= max_c for c in cells)
 
-        count = cond.get("count", 1)
+        count = cond.get("count")
+        if count is None:
+            count = 1
         default_op = "==" if count == 0 else ">="
-        op_func = OPERATORS.get(cond.get("operator", default_op), OPERATORS[default_op])
+        op_key = cond.get("operator") or default_op
+        op_func = OPERATORS.get(op_key, OPERATORS[default_op])
 
         if match == "any":
             return any(op_func(visit_counts.get(c, 0), count) for c in cells)
         return all(op_func(visit_counts.get(c, 0), count) for c in cells)
 
     if check == "at_steps":
-        mode = cond.get("mode", "require")
+        mode = cond.get("rule") or cond.get("mode") or "require"
         cells_set = set(cells)
-        if "step_expr" in cond:
+        if cond.get("step_expr"):
             expr = cond["step_expr"]
             if mode == "avoid":
                 for i, pos in enumerate(path):
@@ -322,7 +333,9 @@ def check_condition(
         return True
 
     if check == "consecutive":
-        count = cond.get("count", 2)
+        count = cond.get("count")
+        if count is None:
+            count = 2
 
         def max_consecutive(cell: tuple[int, int]) -> int:
             max_c = current = 0
@@ -339,7 +352,7 @@ def check_condition(
         return all(max_consecutive(c) >= count for c in cells)
 
     if check == "no_revisit":
-        exceptions = set(resolve_named_cells(cond.get("except", []), cols, rows))
+        exceptions = set(_resolve_no_revisit_exceptions(cond, cols, rows))
         visit_counts: dict[tuple[int, int], int] = {}
         for pos in path:
             visit_counts[pos] = visit_counts.get(pos, 0) + 1
@@ -349,8 +362,11 @@ def check_condition(
         return True
 
     if check == "total_steps":
-        count = cond.get("count", 0)
-        op_func = OPERATORS.get(cond.get("operator", "=="), OPERATORS["=="])
+        count = cond.get("count")
+        if count is None:
+            count = 0
+        op_key = cond.get("operator") or "=="
+        op_func = OPERATORS.get(op_key, OPERATORS["=="])
         return op_func(len(path) - 1, count)
 
     return False
@@ -377,7 +393,7 @@ def get_condition_cells(level_data: dict, cols: int, rows: int) -> list[tuple[in
 
     def extract(cond: dict) -> None:
         if "cells" in cond:
-            cells.update(resolve_named_cells(cond["cells"], cols, rows))
+            cells.update(_resolve_condition_cells(cond, cols, rows))
         if cond.get("check") == "group":
             for item in cond.get("items", []):
                 extract(item)
@@ -401,7 +417,7 @@ def get_condition_requirements(level_data: dict, cols: int, rows: int) -> tuple[
 
     def process(cond: dict) -> None:
         check = cond.get("check", "")
-        cells = resolve_named_cells(cond.get("cells", []), cols, rows)
+        cells = _resolve_condition_cells(cond, cols, rows)
 
         if check == "group":
             for item in cond.get("items", []):
@@ -414,9 +430,9 @@ def get_condition_requirements(level_data: dict, cols: int, rows: int) -> tuple[
             return
 
         if check == "visit":
-            if "min" in cond or "max" in cond:
-                min_c = cond.get("min", 0)
-                max_c = cond.get("max", 999999)
+            if cond.get("min") is not None or cond.get("max") is not None:
+                min_c = cond.get("min") if cond.get("min") is not None else 0
+                max_c = cond.get("max") if cond.get("max") is not None else 999999
                 if max_c >= 999999:
                     text = f"≥{min_c}"
                 elif min_c <= 0:
@@ -426,8 +442,10 @@ def get_condition_requirements(level_data: dict, cols: int, rows: int) -> tuple[
                 for c in cells:
                     add_req(c, f"×{text}", "count")
             else:
-                count = cond.get("count", 1)
-                op = cond.get("operator", ">=")
+                count = cond.get("count")
+                if count is None:
+                    count = 1
+                op = cond.get("operator") or ("==" if count == 0 else ">=")
                 if count == 0:
                     for c in cells:
                         add_req(c, "✕", "avoid")
@@ -440,7 +458,7 @@ def get_condition_requirements(level_data: dict, cols: int, rows: int) -> tuple[
 
         elif check == "at_steps":
             step_text = format_steps(cond)
-            mode = cond.get("mode", "require")
+            mode = cond.get("rule") or cond.get("mode") or "require"
             for c in cells:
                 add_req(
                     c,
@@ -457,19 +475,23 @@ def get_condition_requirements(level_data: dict, cols: int, rows: int) -> tuple[
                 add_req(c, str(i + 1), "order")
 
         elif check == "consecutive":
+            cnt = cond.get("count")
+            if cnt is None:
+                cnt = 2
             for c in cells:
-                add_req(c, f"⟳{cond.get('count', 2)}", "consecutive")
+                add_req(c, f"⟳{cnt}", "consecutive")
 
         elif check == "no_revisit":
-            exceptions = resolve_named_cells(cond.get("except", []), cols, rows)
+            exceptions = _resolve_no_revisit_exceptions(cond, cols, rows)
             for c in exceptions:
                 add_req(c, "∞", "special")
             suffix = f" (except {len(exceptions)})" if exceptions else ""
             add_global(f"No revisits{suffix}", "global")
 
         elif check == "total_steps":
-            op_sym = OP_SYMBOLS.get(cond.get("operator", "=="), "=")
-            add_global(f"Steps: {op_sym}{cond.get('count', 0)}", "steps")
+            op_sym = OP_SYMBOLS.get(cond.get("operator") or "==", "=")
+            cnt = cond.get("count")
+            add_global(f"Steps: {op_sym}{cnt if cnt is not None else 0}", "steps")
 
     for cond in level_data.get("conditions", []):
         process(cond)

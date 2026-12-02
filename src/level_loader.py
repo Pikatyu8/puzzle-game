@@ -4,12 +4,15 @@ import json
 import traceback
 
 from .barriers import BarrierParser
+from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS
 from .geometry import (
     direction_delta,
     extract_target_cells,
     in_bounds,
+    is_coord,
     move_char_to_direction,
     normalize_moves,
+    parse_grid_dims,
     to_coord,
 )
 from .paths import get_level_file_path
@@ -57,10 +60,16 @@ def parse_ascii_layout(level_data: dict) -> None:
 
 
 def _normalize_condition_targets(cond: dict) -> None:
-    """Expand 'cell'/'range'/'ranges' and convert coordinate lists into tuples recursively."""
+    """Normalize legacy coordinate lists/ranges while preserving structured 'cells' dicts."""
+    if not isinstance(cond, dict):
+        return
+
     if cond.get("check") == "group":
         for item in cond.get("items", []):
             _normalize_condition_targets(item)
+        return
+
+    if isinstance(cond.get("cells"), dict):
         return
 
     if any(key in cond for key in ("cell", "range", "ranges")):
@@ -72,10 +81,10 @@ def _normalize_condition_targets(cond: dict) -> None:
     if "cells" in cond:
         raw_cells = cond["cells"]
         if isinstance(raw_cells, list) and len(raw_cells) > 0:
-            if isinstance(raw_cells[0], (int, float)):
+            if is_coord(raw_cells):
                 cond["cells"] = [to_coord(raw_cells)]
             else:
-                cond["cells"] = [to_coord(item) for item in raw_cells]
+                cond["cells"] = [to_coord(item) for item in raw_cells if is_coord(item)]
 
 
 def process_level_data(data: list[dict]) -> list[dict]:
@@ -84,11 +93,16 @@ def process_level_data(data: list[dict]) -> list[dict]:
         parse_ascii_layout(lvl)
 
         if "grid" in lvl:
-            lvl["grid"] = to_coord(lvl["grid"])
-        if "start" in lvl:
+            lvl["grid"] = parse_grid_dims(
+                lvl["grid"], default=(DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS)
+            )
+        if "start" in lvl and is_coord(lvl["start"]):
             lvl["start"] = to_coord(lvl["start"])
 
         if "conditions" in lvl:
+            lvl["conditions"] = [
+                c for c in lvl["conditions"] if isinstance(c, dict) and c.get("check")
+            ]
             for cond in lvl["conditions"]:
                 _normalize_condition_targets(cond)
 
@@ -110,7 +124,11 @@ def load_levels_from_file(filename: str, is_internal: bool = True) -> list[dict]
     try:
         print(f"[LOAD] {path}")
         with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            raw_content = f.read().strip()
+        if not raw_content:
+            print(f"[WARN] Level file is empty: {path}")
+            return None
+        data = json.loads(raw_content)
         if isinstance(data, dict):
             data = [data]
         return process_level_data(data)

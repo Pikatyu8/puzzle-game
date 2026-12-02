@@ -1,5 +1,6 @@
 """Main game loop and CLI launcher."""
 
+import subprocess
 import sys
 
 import pygame
@@ -17,6 +18,7 @@ from .config import (
     COLOR_WALL,
     DEFAULT_GRID_COLS,
     DEFAULT_GRID_ROWS,
+    EDIT_LEVEL_FILENAME,
     FPS,
     MAIN_LEVELS_FILENAME,
     SIDE_PANEL_WIDTH,
@@ -27,24 +29,25 @@ from .dev_tools import DevTools
 from .geometry import move_char_to_direction
 from .level_loader import calculate_target_pos, load_levels_from_file, process_level_data
 from .movable import MovableManager, parse_movable_data
-from .paths import get_level_file_path
+from .paths import get_level_file_path, get_project_root
 from .renderer import (
     GridLayout,
     compute_grid_layout,
-    draw_barriers,
-    draw_condition_hints,
-    draw_dev_coords,
-    draw_editor_indicator,
-    draw_global_requirements,
-    draw_grid,
-    draw_movable_objects,
-    draw_player,
-    draw_requirements,
-    draw_step_numbers,
-    draw_target_cell,
-    get_font,
+    render_level_to_surface,
 )
 from .savestates import StateManager
+
+
+def _spawn_visual_editor(initial_file: str | None = None) -> None:
+    """Launch the Tkinter visual level editor in a separate OS process/window."""
+    cmd = [sys.executable, "-m", "src.visual_editor"]
+    if initial_file:
+        cmd.append(initial_file)
+    try:
+        subprocess.Popen(cmd, cwd=str(get_project_root()))
+        print("[EDITOR] Opened Visual Level Editor window.")
+    except Exception as exc:
+        print(f"[ERROR] Failed to launch Visual Level Editor: {exc}")
 
 
 def run_game(
@@ -174,6 +177,15 @@ def run_game(
             keys = pygame.key.get_pressed()
             if keys[pygame.K_F9] and keys[pygame.K_F11]:
                 dev_tools.grant_access()
+
+            if event.key == pygame.K_F2:
+                edit_file = (
+                    str(get_level_file_path(EDIT_LEVEL_FILENAME, is_internal=False))
+                    if editor_mode
+                    else None
+                )
+                _spawn_visual_editor(edit_file)
+                continue
 
             if event.key == pygame.K_r:
                 full_reset = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
@@ -322,42 +334,23 @@ def run_game(
         if not game_running:
             break
 
-        screen.fill(COLOR_BG)
-        game_surface.fill(COLOR_BG)
-
-        is_preview = show_requirements and bool(level_requirements or global_requirements)
-
-        draw_condition_hints(game_surface, condition_cells, layout.cell_size)
-        draw_target_cell(game_surface, target_grid_pos, layout.cell_size)
-        draw_grid(game_surface, layout.grid_w, layout.grid_h, layout.cell_size)
-        draw_barriers(game_surface, walls_data, COLOR_WALL, layout.cell_size)
-        draw_barriers(game_surface, poison_data, COLOR_POISON, layout.cell_size)
-
-        if not is_preview:
-            draw_step_numbers(game_surface, path_positions, layout.cell_size)
-
-        draw_movable_objects(game_surface, movable_manager, layout.cell_size, dim=is_preview)
-        draw_player(game_surface, player_pos, layout.cell_size, dim=is_preview)
-
-        if show_requirements and level_requirements:
-            draw_requirements(game_surface, level_requirements, layout.cell_size)
-
-        if dev_tools.show_coords:
-            draw_dev_coords(game_surface, layout.grid_cols, layout.grid_rows, layout.cell_size)
-
-        screen.blit(game_surface, (layout.offset_x, layout.offset_y))
-
-        if show_requirements and global_requirements:
-            req_font = get_font(max(12, layout.cell_size // 4), bold=True)
-            draw_global_requirements(
-                screen,
-                global_requirements,
-                req_font,
-                layout.window_w - SIDE_PANEL_WIDTH,
-            )
-
-        if editor_mode:
-            draw_editor_indicator(screen, layout.window_w - SIDE_PANEL_WIDTH, layout.window_h)
+        render_level_to_surface(
+            screen,
+            game_surface,
+            layout,
+            condition_cells=condition_cells,
+            target_grid_pos=target_grid_pos,
+            walls_data=walls_data,
+            poison_data=poison_data,
+            movable_manager=movable_manager,
+            player_pos=player_pos,
+            path_positions=path_positions,
+            show_requirements=show_requirements,
+            level_requirements=level_requirements,
+            global_requirements=global_requirements,
+            show_dev_coords=dev_tools.show_coords,
+            editor_mode=editor_mode,
+        )
 
         pygame.display.flip()
         clock.tick(FPS)
@@ -368,15 +361,32 @@ def run_game(
 
 def main() -> None:
     """CLI menu to select game mode and starting level."""
+    if "--edit-direct" in sys.argv:
+        editor.print_editor_help()
+        levels = editor.reload_edit_level(process_level_data)
+        if levels:
+            run_game(levels, 0, hints_enabled=True, edit_mode_enabled=True)
+        else:
+            print("[ERROR] Could not start editor mode.")
+            sys.exit(1)
+        return
+
     print("\n" + "=" * 50)
     print("          GRID PUZZLE GAME")
     print("=" * 50)
     print("\nSelect mode:")
     print(f"  1 - Load level_files/{MAIN_LEVELS_FILENAME} (main levels)")
     print(f"  2 - Load level_files/{USER_LEVELS_FILENAME} (user levels)")
-    print("  3 - Editor mode (level_files/edit_user_level.json)\n")
+    print("  3 - Editor playtest mode (level_files/edit_user_level.json)")
+    print("  4 - Visual Level Editor (separate window)\n")
 
-    mode = input("Your choice (1/2/3): ").strip()
+    mode = input("Your choice (1/2/3/4): ").strip()
+
+    if mode == "4":
+        from .visual_editor import launch_visual_editor
+
+        launch_visual_editor()
+        return
 
     if mode == "3":
         editor.print_editor_help()
@@ -414,3 +424,7 @@ def main() -> None:
         run_game(levels, clamped_idx, hints_enabled=hints)
     except ValueError:
         run_game(levels, 0, hints_enabled=hints)
+
+
+if __name__ == "__main__":
+    main()

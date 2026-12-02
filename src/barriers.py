@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 from .geometry import (
     ALL_SIDES,
+    extract_area_rects,
     extract_target_shapes,
     generate_perimeter_edges,
     generate_rect_cells,
@@ -12,8 +13,11 @@ from .geometry import (
     is_coord,
     opposite_side,
     parse_sides,
+    resolve_cell_selector,
+    resolve_named_cells,
     to_coord,
 )
+from .level_schema import BLOCK_TYPE_MAP
 
 
 class Barrier(NamedTuple):
@@ -21,17 +25,25 @@ class Barrier(NamedTuple):
 
     pos: tuple[int, int]
     side: str
-    barrier_type: str  # "inner", "outer", or "both"
+    barrier_type: str  # "inner" (exit_only), "outer" (entry_only), or "both"
 
 
 class BarrierParser:
-    """Parses barrier definitions supporting both the current dict and legacy list formats."""
+    """Parses barrier definitions supporting both current dict and legacy list formats."""
+
+    @classmethod
+    def normalize_barrier_type(cls, raw_type, default_type: str = "both") -> str:
+        """Map readable and legacy barrier direction labels to 'inner'/'outer'/'both'."""
+        if not isinstance(raw_type, str):
+            return default_type
+        return BLOCK_TYPE_MAP.get(raw_type.strip().lower(), default_type)
 
     @classmethod
     def is_new_format(cls, item) -> bool:
         """Return True if item matches the dictionary-based barrier format."""
         return isinstance(item, dict) and any(
-            key in item for key in ("cell", "cells", "range", "ranges", "type", "sides", "mode")
+            key in item
+            for key in ("cell", "cells", "range", "ranges", "type", "blocks", "sides", "mode", "fill_mode")
         )
 
     @classmethod
@@ -46,7 +58,11 @@ class BarrierParser:
         return parsed
 
     @classmethod
-    def _collect_except_edges(cls, except_list: list, default_type: str) -> set[tuple[tuple[int, int], str]]:
+    def _collect_except_edges(
+        cls,
+        except_list: list,
+        default_type: str,
+    ) -> set[tuple[tuple[int, int], str]]:
         """Build a set of (cell, side) pairs excluded from barrier generation."""
         except_set: set[tuple[tuple[int, int], str]] = set()
         for exc in except_list:
@@ -65,19 +81,78 @@ class BarrierParser:
         return except_set
 
     @classmethod
+    def _parse_structured_cells(
+        cls,
+        cells_dict: dict,
+        mode: str,
+        sides: list[str],
+        b_type: str,
+        except_set: set[tuple[tuple[int, int], str]],
+    ) -> list[Barrier]:
+        """Parse the self-explanatory {'individual_cells', 'area', 'crop', 'preset'} cells dict."""
+        barriers: list[Barrier] = []
+
+        crop_cells: set[tuple[int, int]] = set()
+        for crop_key in ("crop", "crops"):
+            if crop_key in cells_dict and cells_dict[crop_key] is not None:
+                crop_cells.update(resolve_cell_selector(cells_dict[crop_key]))
+
+        if mode == "perimeter":
+            for c in cells_dict.get("individual_cells", []) or []:
+                if is_coord(c):
+                    cell = to_coord(c)
+                    if cell not in crop_cells:
+                        for side in sides:
+                            if (cell, side) not in except_set:
+                                barriers.append(Barrier(cell, side, b_type))
+
+            for area_key in ("area", "areas"):
+                if area_key in cells_dict and cells_dict[area_key] is not None:
+                    for start, end in extract_area_rects(cells_dict[area_key]):
+                        for coords, side in generate_perimeter_edges(start, end, sides):
+                            if coords not in crop_cells and (coords, side) not in except_set:
+                                barriers.append(Barrier(coords, side, b_type))
+
+            preset = cells_dict.get("preset")
+            if isinstance(preset, str) and preset:
+                for cell in resolve_named_cells(preset, 0, 0):
+                    if cell not in crop_cells:
+                        for side in sides:
+                            if (cell, side) not in except_set:
+                                barriers.append(Barrier(cell, side, b_type))
+        else:
+            for cell in resolve_cell_selector(cells_dict):
+                for side in sides:
+                    if (cell, side) not in except_set:
+                        barriers.append(Barrier(cell, side, b_type))
+
+        return barriers
+
+    @classmethod
     def parse_item(cls, item: dict, default_type: str = "both") -> list[Barrier]:
         """Parse a single dictionary-format barrier specification."""
         if not isinstance(item, dict):
             return []
 
         barriers: list[Barrier] = []
-        b_type = item.get("type", default_type)
-        mode = item.get("mode", "fill")
+        raw_type = item.get("blocks", item.get("type", default_type))
+        b_type = cls.normalize_barrier_type(raw_type, default_type=default_type)
+        mode = item.get("fill_mode", item.get("mode", "fill")) or "fill"
         sides = parse_sides(item.get("sides", "all"))
-        targets = extract_target_shapes(item)
-        except_set = cls._collect_except_edges(item.get("except", []), b_type)
+        except_set = cls._collect_except_edges(item.get("except", []) or [], b_type)
 
-        for target in targets:
+        if "cells" in item and isinstance(item["cells"], dict):
+            barriers.extend(
+                cls._parse_structured_cells(item["cells"], mode, sides, b_type, except_set)
+            )
+
+        # Also handle legacy/sibling cell/range/ranges fields (and list-style 'cells')
+        sibling_dict = {
+            k: v
+            for k, v in item.items()
+            if k in ("cell", "range", "ranges") or (k == "cells" and isinstance(v, list))
+        }
+        for target in extract_target_shapes(sibling_dict):
             if target[0] == "cell":
                 cell = target[1]
                 for side in sides:
@@ -199,7 +274,11 @@ def is_entry_blocked(
     return False
 
 
-def is_path_clear(current_pos: tuple[int, int] | list[int], next_pos: tuple[int, int] | list[int], barriers_data) -> bool:
+def is_path_clear(
+    current_pos: tuple[int, int] | list[int],
+    next_pos: tuple[int, int] | list[int],
+    barriers_data,
+) -> bool:
     """Return True if moving between two adjacent cells does not cross any barrier."""
     if not barriers_data:
         return True

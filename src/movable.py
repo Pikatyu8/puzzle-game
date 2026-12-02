@@ -346,10 +346,13 @@ def parse_movable_data(movable_list: list) -> MovableManager:
         if not isinstance(item, dict):
             continue
 
-        blocked_raw = item.get("blocked", [])
+        blocked_raw = item.get("blocked_push_from", item.get("blocked", []))
         blocked = parse_sides(blocked_raw, default_all=False) if blocked_raw else []
-        can_push = parse_bool(item.get("can_push", True), default=True)
-        can_be_pushed_by = parse_bool(item.get("can_be_pushed_by", True), default=True)
+        can_push = parse_bool(item.get("can_push_others", item.get("can_push", True)), default=True)
+        can_be_pushed_by = parse_bool(
+            item.get("can_be_pushed_by_box", item.get("can_be_pushed_by", True)),
+            default=True,
+        )
         connected = parse_bool(item.get("connected", False), default=False)
 
         group_id = None

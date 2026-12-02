@@ -1,4 +1,4 @@
-"""Grid coordinates, directions, sides, and target selector utilities."""
+"""Grid coordinates, directions, sides, and unified cell-selector utilities."""
 
 from typing import Iterable
 
@@ -58,6 +58,12 @@ MOVE_ARROWS = {
     "r": "→",
 }
 
+NAMED_CELL_PRESETS = ("corners", "edges", "center")
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
 
 def in_bounds(pos: tuple[int, int] | list[int], cols: int, rows: int) -> bool:
     """Return True if (x, y) lies within grid dimensions [0..cols-1, 0..rows-1]."""
@@ -65,18 +71,49 @@ def in_bounds(pos: tuple[int, int] | list[int], cols: int, rows: int) -> bool:
 
 
 def is_coord(item) -> bool:
-    """Return True if item represents a 2D numeric coordinate [x, y]."""
-    return (
-        isinstance(item, (list, tuple))
-        and len(item) == 2
-        and isinstance(item[0], (int, float))
-        and isinstance(item[1], (int, float))
-    )
+    """Return True if item represents a valid 2D numeric coordinate [x, y] or {x, y}."""
+    if isinstance(item, (list, tuple)) and len(item) == 2:
+        return _is_number(item[0]) and _is_number(item[1])
+    if isinstance(item, dict) and "x" in item and "y" in item:
+        return _is_number(item["x"]) and _is_number(item["y"])
+    return False
 
 
 def to_coord(item) -> tuple[int, int]:
-    """Convert a 2-element sequence into an integer (x, y) tuple."""
-    return (int(item[0]), int(item[1]))
+    """Convert [x, y] or {'x': x, 'y': y} into an integer (x, y) tuple."""
+    if isinstance(item, dict) and "x" in item and "y" in item:
+        if not (_is_number(item["x"]) and _is_number(item["y"])):
+            raise ValueError(f"Invalid coordinate object: {item}")
+        return (int(item["x"]), int(item["y"]))
+    if isinstance(item, (list, tuple)) and len(item) == 2:
+        if not (_is_number(item[0]) and _is_number(item[1])):
+            raise ValueError(f"Invalid coordinate pair: {item}")
+        return (int(item[0]), int(item[1]))
+    raise ValueError(f"Unsupported coordinate format: {item}")
+
+
+def parse_grid_dims(grid_spec, default: tuple[int, int] = (16, 12)) -> tuple[int, int]:
+    """Parse grid size from [cols, rows] or {'cols': ..., 'rows': ...}."""
+    if isinstance(grid_spec, (list, tuple)) and len(grid_spec) == 2:
+        if _is_number(grid_spec[0]) and _is_number(grid_spec[1]):
+            return (int(grid_spec[0]), int(grid_spec[1]))
+    elif isinstance(grid_spec, dict):
+        cols = grid_spec.get("cols", grid_spec.get("width"))
+        rows = grid_spec.get("rows", grid_spec.get("height"))
+        if _is_number(cols) and _is_number(rows):
+            return (int(cols), int(rows))
+    return default
+
+
+def is_valid_grid_spec(grid_spec) -> bool:
+    """Return True if grid_spec defines positive integer cols and rows."""
+    if isinstance(grid_spec, (list, tuple)) and len(grid_spec) == 2:
+        return _is_number(grid_spec[0]) and _is_number(grid_spec[1]) and grid_spec[0] > 0 and grid_spec[1] > 0
+    if isinstance(grid_spec, dict):
+        cols = grid_spec.get("cols", grid_spec.get("width"))
+        rows = grid_spec.get("rows", grid_spec.get("height"))
+        return _is_number(cols) and _is_number(rows) and cols > 0 and rows > 0
+    return False
 
 
 def parse_direction(value) -> str | None:
@@ -172,21 +209,21 @@ def are_neighbors(pos1: tuple[int, int], pos2: tuple[int, int]) -> bool:
 
 def generate_rect_cells(start, end) -> list[tuple[int, int]]:
     """Generate all integer cell coordinates inside an inclusive rectangle."""
-    x1, y1 = int(start[0]), int(start[1])
-    x2, y2 = int(end[0]), int(end[1])
+    sx, sy = to_coord(start)
+    ex, ey = to_coord(end)
     return [
         (x, y)
-        for x in range(min(x1, x2), max(x1, x2) + 1)
-        for y in range(min(y1, y2), max(y1, y2) + 1)
+        for x in range(min(sx, ex), max(sx, ex) + 1)
+        for y in range(min(sy, ey), max(sy, ey) + 1)
     ]
 
 
 def generate_perimeter_edges(start, end, sides: Iterable[str]) -> list[tuple[tuple[int, int], str]]:
     """Generate (cell, side) pairs along the outer perimeter of a rectangle."""
-    x1 = min(int(start[0]), int(end[0]))
-    y1 = min(int(start[1]), int(end[1]))
-    x2 = max(int(start[0]), int(end[0]))
-    y2 = max(int(start[1]), int(end[1]))
+    sx, sy = to_coord(start)
+    ex, ey = to_coord(end)
+    x1, x2 = min(sx, ex), max(sx, ex)
+    y1, y2 = min(sy, ey), max(sy, ey)
 
     sides_set = set(sides)
     result = []
@@ -201,6 +238,117 @@ def generate_perimeter_edges(start, end, sides: Iterable[str]) -> list[tuple[tup
     return result
 
 
+def resolve_named_cells(cells_spec, grid_cols: int, grid_rows: int) -> list[tuple[int, int]]:
+    """Resolve named cell presets ('corners', 'edges', 'center') or coordinate lists."""
+    if isinstance(cells_spec, list):
+        return [to_coord(c) for c in cells_spec if is_coord(c)]
+    if cells_spec == "corners" and grid_cols > 0 and grid_rows > 0:
+        return [
+            (0, 0),
+            (grid_cols - 1, 0),
+            (0, grid_rows - 1),
+            (grid_cols - 1, grid_rows - 1),
+        ]
+    if cells_spec == "edges" and grid_cols > 0 and grid_rows > 0:
+        edges = set()
+        for x in range(grid_cols):
+            edges.add((x, 0))
+            edges.add((x, grid_rows - 1))
+        for y in range(grid_rows):
+            edges.add((0, y))
+            edges.add((grid_cols - 1, y))
+        return list(edges)
+    if cells_spec == "center" and grid_cols > 0 and grid_rows > 0:
+        return [(grid_cols // 2, grid_rows // 2)]
+    return []
+
+
+def extract_area_rects(area_spec) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Extract valid (from_coord, to_coord) pairs from an area dict or list of area dicts."""
+    rects: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    if isinstance(area_spec, dict):
+        if "from" in area_spec and "to" in area_spec:
+            if is_coord(area_spec["from"]) and is_coord(area_spec["to"]):
+                rects.append((to_coord(area_spec["from"]), to_coord(area_spec["to"])))
+    elif isinstance(area_spec, list):
+        for entry in area_spec:
+            if isinstance(entry, dict) and "from" in entry and "to" in entry:
+                if is_coord(entry["from"]) and is_coord(entry["to"]):
+                    rects.append((to_coord(entry["from"]), to_coord(entry["to"])))
+            elif (
+                isinstance(entry, (list, tuple))
+                and len(entry) == 2
+                and is_coord(entry[0])
+                and is_coord(entry[1])
+            ):
+                rects.append((to_coord(entry[0]), to_coord(entry[1])))
+    return rects
+
+
+def resolve_cell_selector(spec, grid_cols: int = 0, grid_rows: int = 0) -> list[tuple[int, int]]:
+    """
+    Resolve either the structured 'cells' dict or legacy cell specifications.
+
+    Structured dict format:
+        {
+            "individual_cells": [[0, 0], [1, 1]],
+            "area": {"from": [2, 2], "to": [5, 5]},   # or list of {"from", "to"}
+            "crop": {"from": [3, 3], "to": [4, 4]},   # or list / nested selector
+            "preset": "corners"                        # "corners" | "edges" | "center"
+        }
+    """
+    if spec is None:
+        return []
+
+    if isinstance(spec, str):
+        return resolve_named_cells(spec, grid_cols, grid_rows)
+
+    if isinstance(spec, list):
+        if is_coord(spec):
+            return [to_coord(spec)]
+        collected: list[tuple[int, int]] = []
+        for item in spec:
+            collected.extend(resolve_cell_selector(item, grid_cols, grid_rows))
+        return list(dict.fromkeys(collected))
+
+    if isinstance(spec, dict):
+        if "from" in spec and "to" in spec:
+            if is_coord(spec["from"]) and is_coord(spec["to"]):
+                return generate_rect_cells(spec["from"], spec["to"])
+            return []
+
+        if "x" in spec and "y" in spec:
+            return [to_coord(spec)] if is_coord(spec) else []
+
+        cells: list[tuple[int, int]] = []
+
+        for c in spec.get("individual_cells", []) or []:
+            if is_coord(c):
+                cells.append(to_coord(c))
+
+        for area_key in ("area", "areas"):
+            if area_key in spec and spec[area_key] is not None:
+                for start, end in extract_area_rects(spec[area_key]):
+                    cells.extend(generate_rect_cells(start, end))
+
+        preset = spec.get("preset")
+        if isinstance(preset, str) and preset:
+            cells.extend(resolve_named_cells(preset, grid_cols, grid_rows))
+        elif isinstance(preset, list):
+            for p in preset:
+                if isinstance(p, str) and p:
+                    cells.extend(resolve_named_cells(p, grid_cols, grid_rows))
+
+        cropped: set[tuple[int, int]] = set()
+        for crop_key in ("crop", "crops"):
+            if crop_key in spec and spec[crop_key] is not None:
+                cropped.update(resolve_cell_selector(spec[crop_key], grid_cols, grid_rows))
+
+        return list(dict.fromkeys(c for c in cells if c not in cropped))
+
+    return []
+
+
 def has_target_spec(item) -> bool:
     """Return True if a dict contains any standard target coordinate keys."""
     return isinstance(item, dict) and any(
@@ -212,66 +360,54 @@ def extract_target_shapes(item: dict) -> list[tuple]:
     """Extract normalized ('cell', (x, y)) and ('range', start, end) targets from a dict."""
     targets = []
 
-    if "cell" in item:
+    if "cell" in item and is_coord(item["cell"]):
         targets.append(("cell", to_coord(item["cell"])))
 
     if "cells" in item and isinstance(item["cells"], list):
         for coord in item["cells"]:
-            targets.append(("cell", to_coord(coord)))
+            if is_coord(coord):
+                targets.append(("cell", to_coord(coord)))
 
     if "range" in item:
         r = item["range"]
-        targets.append(("range", to_coord(r[0]), to_coord(r[1])))
-
-    if "ranges" in item:
-        for r in item["ranges"]:
+        if isinstance(r, (list, tuple)) and len(r) == 2 and is_coord(r[0]) and is_coord(r[1]):
             targets.append(("range", to_coord(r[0]), to_coord(r[1])))
+
+    if "ranges" in item and isinstance(item["ranges"], list):
+        for r in item["ranges"]:
+            if isinstance(r, (list, tuple)) and len(r) == 2 and is_coord(r[0]) and is_coord(r[1]):
+                targets.append(("range", to_coord(r[0]), to_coord(r[1])))
 
     return targets
 
 
-def extract_target_cells(item: dict, include_cells_list: bool = True) -> list[tuple[int, int]]:
-    """Expand 'cell', 'cells', 'range', and 'ranges' fields into a list of cell tuples."""
-    cells = []
+def extract_target_cells(
+    item: dict,
+    include_cells_list: bool = True,
+    grid_cols: int = 0,
+    grid_rows: int = 0,
+) -> list[tuple[int, int]]:
+    """Expand 'cell', 'cells' (dict/list/str), 'range', and 'ranges' into cell tuples."""
+    cells: list[tuple[int, int]] = []
 
-    if "cell" in item:
+    if "cell" in item and is_coord(item["cell"]):
         cells.append(to_coord(item["cell"]))
 
-    if include_cells_list and "cells" in item and isinstance(item["cells"], list):
-        for coord in item["cells"]:
-            cells.append(to_coord(coord))
+    if "cells" in item:
+        cells_spec = item["cells"]
+        if isinstance(cells_spec, dict):
+            cells.extend(resolve_cell_selector(cells_spec, grid_cols, grid_rows))
+        elif include_cells_list and isinstance(cells_spec, list):
+            cells.extend(resolve_cell_selector(cells_spec, grid_cols, grid_rows))
 
     if "range" in item:
         r = item["range"]
-        cells.extend(generate_rect_cells(r[0], r[1]))
-
-    if "ranges" in item:
-        for r in item["ranges"]:
+        if isinstance(r, (list, tuple)) and len(r) == 2 and is_coord(r[0]) and is_coord(r[1]):
             cells.extend(generate_rect_cells(r[0], r[1]))
 
-    return cells
+    if "ranges" in item and isinstance(item["ranges"], list):
+        for r in item["ranges"]:
+            if isinstance(r, (list, tuple)) and len(r) == 2 and is_coord(r[0]) and is_coord(r[1]):
+                cells.extend(generate_rect_cells(r[0], r[1]))
 
-
-def resolve_named_cells(cells_spec, grid_cols: int, grid_rows: int) -> list[tuple[int, int]]:
-    """Resolve cell lists or named cell presets ('corners', 'edges', 'center')."""
-    if isinstance(cells_spec, list):
-        return [tuple(c) for c in cells_spec]
-    if cells_spec == "corners":
-        return [
-            (0, 0),
-            (grid_cols - 1, 0),
-            (0, grid_rows - 1),
-            (grid_cols - 1, grid_rows - 1),
-        ]
-    if cells_spec == "edges":
-        edges = set()
-        for x in range(grid_cols):
-            edges.add((x, 0))
-            edges.add((x, grid_rows - 1))
-        for y in range(grid_rows):
-            edges.add((0, y))
-            edges.add((grid_cols - 1, y))
-        return list(edges)
-    if cells_spec == "center":
-        return [(grid_cols // 2, grid_rows // 2)]
-    return []
+    return list(dict.fromkeys(cells))
