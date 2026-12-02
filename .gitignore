@@ -31,3 +31,4 @@ TODO.md
 exported_modules.*
 build/
 __pycache__/
+main.spec
