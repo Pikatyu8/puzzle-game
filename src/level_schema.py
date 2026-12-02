@@ -184,6 +184,13 @@ def create_empty_movable() -> dict:
     }
 
 
+def create_empty_gamemodes() -> dict:
+    """Create default gameplay mode toggles for a level."""
+    return {
+        "grab_boxes": False,
+    }
+
+
 def create_empty_level() -> dict:
     """Create a blank first-level skeleton with all top-level fields initialized."""
     return {
@@ -191,6 +198,7 @@ def create_empty_level() -> dict:
         "type": "",
         "grid": {"cols": None, "rows": None},
         "start": [None, None],
+        "gamemodes": create_empty_gamemodes(),
         "ans": "",
         "conditions": [],
         "movable": [],
@@ -229,7 +237,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         name="level",
         value_type="dict",
         description="A single puzzle level definition containing grid dimensions, start position, barriers, movables, and win conditions.",
-        optional_children=("name", "type", "grid", "start", "ans", "conditions", "movable", "walls", "poison", "hint", "layout"),
+        optional_children=("name", "type", "grid", "start", "gamemodes", "ans", "conditions", "movable", "walls", "poison", "hint", "layout"),
     ),
     "name": FieldSpec(
         name="name",
@@ -622,6 +630,19 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         value_type="bool",
         description="If true, another box can push this box (if false, only the player can push it directly).",
         default_factory=lambda: True,
+    ),
+    "gamemodes": FieldSpec(
+        name="gamemodes",
+        value_type="dict",
+        description="Optional gameplay mechanics toggles enabled for this level.",
+        optional_children=("grab_boxes",),
+        default_factory=create_empty_gamemodes,
+    ),
+    "grab_boxes": FieldSpec(
+        name="grab_boxes",
+        value_type="bool",
+        description="If true, hold Shift + press an arrow toward an adjacent box to grab it, then move while holding Shift to drag or pull it.",
+        default_factory=lambda: False,
     ),
 }
 

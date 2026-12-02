@@ -20,6 +20,7 @@ class StateManager:
         player_history,
         dev_recording,
         movable_state=None,
+        grab_dir: str | None = None,
     ) -> dict:
         return {
             "pos": list(player_pos),
@@ -27,6 +28,7 @@ class StateManager:
             "hist": list(player_history),
             "dev": list(dev_recording),
             "movable": copy.deepcopy(movable_state) if movable_state is not None else None,
+            "grab_dir": grab_dir,
             "step_count": len(path_positions),
         }
 
@@ -37,10 +39,11 @@ class StateManager:
         player_history,
         dev_recording,
         movable_state=None,
+        grab_dir: str | None = None,
     ) -> None:
         """Push the current state onto the undo history stack."""
         state = self._build_snapshot(
-            player_pos, path_positions, player_history, dev_recording, movable_state
+            player_pos, path_positions, player_history, dev_recording, movable_state, grab_dir
         )
         self.history.append(state)
         if len(self.history) > self.max_history:
@@ -59,10 +62,11 @@ class StateManager:
         player_history,
         dev_recording,
         movable_state=None,
+        grab_dir: str | None = None,
     ) -> None:
         """Save the current state to the manual save slot."""
         self.manual_slot = self._build_snapshot(
-            player_pos, path_positions, player_history, dev_recording, movable_state
+            player_pos, path_positions, player_history, dev_recording, movable_state, grab_dir
         )
         print(f"[SAVE] Saved at step: {max(0, len(path_positions) - 1)}")
 

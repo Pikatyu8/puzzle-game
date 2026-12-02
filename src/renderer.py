@@ -365,13 +365,29 @@ def draw_movable_objects(surface: pygame.Surface, manager, cell_size: int, dim: 
                 )
 
 
-def draw_player(surface: pygame.Surface, player_pos, cell_size: int, dim: bool = False) -> None:
-    """Draw the player circle."""
+def draw_player(
+    surface: pygame.Surface,
+    player_pos,
+    cell_size: int,
+    dim: bool = False,
+    grabbing: bool = False,
+) -> None:
+    """Draw the player circle (with an orange outline when holding a box)."""
     px = player_pos[0] * cell_size + cell_size // 2
     py = player_pos[1] * cell_size + cell_size // 2
     radius = int(cell_size * 0.4)
-    color = dim_color(COLOR_PLAYER, 0.4) if dim else COLOR_PLAYER
-    pygame.draw.circle(surface, color, (px, py), radius)
+    factor = 0.4 if dim else 1.0
+
+    if grabbing:
+        outer_color = dim_color(COLOR_MOVABLE, factor)
+        inner_color = dim_color(COLOR_PLAYER, factor)
+        inner_radius = max(1, int(radius * 0.8))
+        pygame.draw.circle(surface, outer_color, (px, py), radius)
+        pygame.draw.circle(surface, inner_color, (px, py), inner_radius)
+    else:
+        color = dim_color(COLOR_PLAYER, factor)
+        pygame.draw.circle(surface, color, (px, py), radius)
+
     if dim:
         pygame.draw.circle(surface, COLOR_PLAYER_DIM_BORDER, (px, py), radius, 1)
 
@@ -549,6 +565,7 @@ def render_level_to_surface(
     global_requirements: list[dict] | None = None,
     show_dev_coords: bool = False,
     editor_mode: bool = False,
+    grabbing: bool = False,
     panel_width: int = SIDE_PANEL_WIDTH,
 ) -> None:
     """Render an entire level frame onto target_surface (shared by game and visual preview)."""
@@ -569,7 +586,7 @@ def render_level_to_surface(
     draw_movable_objects(game_surface, movable_manager, layout.cell_size, dim=is_preview)
 
     if player_pos is not None:
-        draw_player(game_surface, player_pos, layout.cell_size, dim=is_preview)
+        draw_player(game_surface, player_pos, layout.cell_size, dim=is_preview, grabbing=grabbing)
     elif start_pos is not None:
         draw_start_pos(game_surface, start_pos, layout.cell_size, dim=is_preview)
 

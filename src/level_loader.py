@@ -12,6 +12,7 @@ from .geometry import (
     is_coord,
     move_char_to_direction,
     normalize_moves,
+    parse_bool,
     parse_grid_dims,
     to_coord,
 )
@@ -87,6 +88,18 @@ def _normalize_condition_targets(cond: dict) -> None:
                 cond["cells"] = [to_coord(item) for item in raw_cells if is_coord(item)]
 
 
+def parse_gamemodes(raw_gamemodes) -> dict[str, bool]:
+    """Normalize level 'gamemodes' settings into explicit boolean flags."""
+    flags = {"grab_boxes": False}
+    if isinstance(raw_gamemodes, dict):
+        flags["grab_boxes"] = parse_bool(raw_gamemodes.get("grab_boxes", False), default=False)
+    elif isinstance(raw_gamemodes, list):
+        tokens = {str(item).strip().lower() for item in raw_gamemodes}
+        if tokens & {"grab_boxes", "grab", "pull", "pulling"}:
+            flags["grab_boxes"] = True
+    return flags
+
+
 def process_level_data(data: list[dict]) -> list[dict]:
     """Normalize raw JSON level dicts into ready-to-play level structures."""
     for lvl in data:
@@ -98,6 +111,8 @@ def process_level_data(data: list[dict]) -> list[dict]:
             )
         if "start" in lvl and is_coord(lvl["start"]):
             lvl["start"] = to_coord(lvl["start"])
+
+        lvl["gamemodes"] = parse_gamemodes(lvl.get("gamemodes"))
 
         if "conditions" in lvl:
             lvl["conditions"] = [

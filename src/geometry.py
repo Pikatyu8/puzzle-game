@@ -65,6 +65,21 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def parse_bool(value, default: bool = False) -> bool:
+    """Safely parse boolean flags that may arrive as booleans or strings from JSON."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "1", "yes"):
+            return True
+        if normalized in ("false", "0", "no", ""):
+            return False
+    if value is None:
+        return default
+    return bool(value)
+
+
 def in_bounds(pos: tuple[int, int] | list[int], cols: int, rows: int) -> bool:
     """Return True if (x, y) lies within grid dimensions [0..cols-1, 0..rows-1]."""
     return 0 <= pos[0] < cols and 0 <= pos[1] < rows

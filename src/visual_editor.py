@@ -223,6 +223,7 @@ class VisualLevelEditor:
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<Button-3>", self._on_tree_right_click)
         self.tree.bind("<Button-2>", self._on_tree_right_click)
+        self.tree.bind("<Delete>", self._on_tree_delete_key)
 
         # Right panel: Inline Auto-Saving Editor + Schema Documentation
         right_frame = tk.Frame(paned, bg=self.BG_PANEL)
@@ -444,6 +445,59 @@ class VisualLevelEditor:
             self._build_dict_editor(path, val)
         else:
             self._build_scalar_editor(path, val, spec)
+
+        if self._can_delete_path(path):
+            action_row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
+            action_row.pack(fill=tk.X, pady=(8, 0))
+            del_label = "Delete Field" if isinstance(path[-1], str) else "Delete Item"
+            tk.Button(
+                action_row,
+                text=del_label,
+                command=lambda p=path: self._delete_node(p),
+                bg="#8b2626",
+                fg="#ffffff",
+                activebackground="#a83232",
+                activeforeground="#ffffff",
+                relief=tk.FLAT,
+                padx=10,
+                pady=3,
+                font=("Segoe UI", 9),
+            ).pack(side=tk.RIGHT)
+
+    def _can_delete_path(self, path: tuple) -> bool:
+        """Return True if the node at path can be safely removed."""
+        if not path:
+            return False
+        if isinstance(path[-1], str):
+            return len(path) >= 2
+        if isinstance(path[-1], int):
+            parent_path = path[:-1]
+            if parent_path and resolve_node_spec(self.data, parent_path).value_type == "coord":
+                return False
+            parent_list = self.data if parent_path == () else get_value_at_path(self.data, parent_path)
+            if not isinstance(parent_list, list):
+                return False
+            if parent_path == () and len(parent_list) <= 1:
+                return False
+            return 0 <= path[-1] < len(parent_list)
+        return False
+
+    def _delete_node(self, path: tuple) -> None:
+        """Delete a dict field or list item at path."""
+        if not self._can_delete_path(path):
+            return
+        if isinstance(path[-1], str):
+            self._remove_dict_field(path[:-1], path[-1])
+        elif isinstance(path[-1], int):
+            self._delete_list_item(path[:-1], path[-1])
+
+    def _on_tree_delete_key(self, _event) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        path = self.iid_to_path.get(sel[0])
+        if path is not None:
+            self._delete_node(path)
 
     def _commit_inline_value(self, path: tuple, new_val) -> None:
         """Auto-save value in memory, update tree labels in-place, and refresh preview."""
@@ -868,14 +922,19 @@ class VisualLevelEditor:
         if path and isinstance(path[-1], int):
             parent_path = path[:-1]
             idx = path[-1]
-            parent_list = get_value_at_path(self.data, parent_path)
-            if isinstance(parent_list, list) and not (parent_path == () and len(parent_list) <= 1):
+            parent_list = self.data if parent_path == () else get_value_at_path(self.data, parent_path)
+            is_coord_axis = bool(parent_path) and resolve_node_spec(self.data, parent_path).value_type == "coord"
+            if (
+                isinstance(parent_list, list)
+                and not is_coord_axis
+                and not (parent_path == () and len(parent_list) <= 1)
+            ):
                 menu.add_command(label="Duplicate item", command=lambda: self._duplicate_list_item(parent_path, idx))
                 if idx > 0:
                     menu.add_command(label="Move up", command=lambda: self._move_list_item(parent_path, idx, -1))
                 if idx < len(parent_list) - 1:
                     menu.add_command(label="Move down", command=lambda: self._move_list_item(parent_path, idx, 1))
-                menu.add_command(label="Delete item", command=lambda: self._delete_list_item(parent_path, idx))
+                menu.add_command(label="Delete item", command=lambda: self._delete_node(path))
                 menu.add_separator()
 
         if len(path) >= 2 and isinstance(path[-1], str):
@@ -883,10 +942,10 @@ class VisualLevelEditor:
                 label="Clear value",
                 command=lambda: self._clear_field(path, spec.value_type),
             )
-            if len(path) > 2:
+            if self._can_delete_path(path):
                 menu.add_command(
-                    label="Remove field",
-                    command=lambda: self._remove_dict_field(path[:-1], path[-1]),
+                    label="Delete field",
+                    command=lambda: self._delete_node(path),
                 )
 
         if len(path) == 1:

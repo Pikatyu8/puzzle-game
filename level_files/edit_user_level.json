@@ -44,7 +44,12 @@
   "movable": [
     {
       "cells": {
-        "individual_cells": [],
+        "individual_cells": [
+          [
+            4,
+            4
+          ]
+        ],
         "area": {
           "from": [
             null,
@@ -55,16 +60,7 @@
             null
           ]
         },
-        "crop": {
-          "from": [
-            null,
-            null
-          ],
-          "to": [
-            null,
-            null
-          ]
-        }
+        "crop": {}
       },
       "blocked_push_from": [],
       "connected": false,
@@ -74,5 +70,8 @@
   ],
   "walls": [],
   "poison": [],
-  "hint": ""
+  "hint": "",
+  "gamemodes": {
+    "grab_boxes": true
+  }
 }

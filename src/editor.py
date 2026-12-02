@@ -174,6 +174,9 @@ def collect_validation_messages(level_data: dict) -> tuple[list[str], list[str]]
             elif check not in CONDITION_CHECKS:
                 warnings.append(f"conditions[{i}] has unknown check '{check}'")
 
+    if "gamemodes" in level_data and not isinstance(level_data["gamemodes"], (dict, list)):
+        errors.append("Field 'gamemodes' must be an object (e.g., {'grab_boxes': true})")
+
     if "movable" in level_data:
         for i, item in enumerate(level_data["movable"]):
             if not isinstance(item, dict):

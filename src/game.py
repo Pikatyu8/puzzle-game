@@ -13,7 +13,6 @@ from .conditions import (
     get_condition_requirements,
 )
 from .config import (
-    COLOR_BG,
     COLOR_POISON,
     COLOR_WALL,
     DEFAULT_GRID_COLS,
@@ -21,7 +20,6 @@ from .config import (
     EDIT_LEVEL_FILENAME,
     FPS,
     MAIN_LEVELS_FILENAME,
-    SIDE_PANEL_WIDTH,
     UNDO_HISTORY_LIMIT,
     USER_LEVELS_FILENAME,
 )
@@ -89,6 +87,8 @@ def run_game(
     level_requirements: dict = {}
     global_requirements: list[dict] = []
     show_requirements = True
+    grab_enabled = False
+    grab_dir: str | None = None
 
     movable_manager = MovableManager()
     state_manager = StateManager(max_history=UNDO_HISTORY_LIMIT)
@@ -104,7 +104,8 @@ def run_game(
         nonlocal screen, game_surface, layout
         nonlocal player_pos, player_history, path_positions, target_grid_pos
         nonlocal level_conditions, condition_cells, poison_data, walls_data
-        nonlocal level_requirements, global_requirements, show_requirements, movable_manager
+        nonlocal level_requirements, global_requirements, show_requirements
+        nonlocal movable_manager, grab_enabled, grab_dir
 
         lvl = levels[idx]
         cols, rows = lvl.get("grid", (DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS))
@@ -117,6 +118,8 @@ def run_game(
         player_history = []
         dev_tools.clear_recording()
         path_positions = [tuple(player_pos)]
+        grab_dir = None
+        grab_enabled = bool(lvl.get("gamemodes", {}).get("grab_boxes", False))
 
         if clear_history:
             state_manager.reset()
@@ -152,12 +155,15 @@ def run_game(
         pygame.display.set_caption(f"{mode_prefix}{name} ({cols}x{rows})")
 
     def restore_snapshot(data: dict) -> None:
-        nonlocal player_pos, path_positions, player_history, show_requirements
+        nonlocal player_pos, path_positions, player_history, show_requirements, grab_dir
         player_pos = data["pos"]
         path_positions = data["path"]
         player_history = data["hist"]
         dev_tools.set_recording(data["dev"])
         movable_manager.restore_state(data.get("movable"))
+        keys_now = pygame.key.get_pressed()
+        shift_held = keys_now[pygame.K_LSHIFT] or keys_now[pygame.K_RSHIFT]
+        grab_dir = data.get("grab_dir") if (grab_enabled and shift_held) else None
         if len(path_positions) > 1:
             show_requirements = False
 
@@ -171,10 +177,27 @@ def run_game(
                 game_running = False
                 continue
 
+            if event.type == pygame.WINDOWFOCUSLOST:
+                grab_dir = None
+                continue
+
+            if event.type == pygame.KEYUP:
+                if event.key in (pygame.K_LSHIFT, pygame.K_RSHIFT):
+                    keys_up = pygame.key.get_pressed()
+                    if not (keys_up[pygame.K_LSHIFT] or keys_up[pygame.K_RSHIFT]):
+                        if grab_dir is not None:
+                            grab_dir = None
+                            print("[BOX] Released box")
+                continue
+
             if event.type != pygame.KEYDOWN:
                 continue
 
             keys = pygame.key.get_pressed()
+            shift_held = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
+            if not shift_held:
+                grab_dir = None
+
             if keys[pygame.K_F9] and keys[pygame.K_F11]:
                 dev_tools.grant_access()
 
@@ -188,8 +211,7 @@ def run_game(
                 continue
 
             if event.key == pygame.K_r:
-                full_reset = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
-                load_level(current_idx, clear_history=full_reset)
+                load_level(current_idx, clear_history=shift_held)
                 continue
 
             if event.key == pygame.K_x:
@@ -211,6 +233,7 @@ def run_game(
                     player_history,
                     dev_tools.recording,
                     movable_manager.copy_state(),
+                    grab_dir,
                 )
                 continue
 
@@ -243,6 +266,14 @@ def run_game(
                 move_dir = move_char_to_direction(move)
                 assert move_dir is not None
 
+                # Step 2b: Grab adjacent box while Shift is held without taking a movement step
+                if grab_enabled and shift_held and grab_dir is None:
+                    grabbed = movable_manager.try_grab(player_pos, move, walls_data, is_path_clear)
+                    if grabbed is not None:
+                        grab_dir = grabbed
+                        print(f"[BOX] Grabbed box ({grab_dir})")
+                        continue
+
                 if is_exit_blocked(player_pos, move_dir, poison_data):
                     state_manager.push(
                         player_pos,
@@ -250,15 +281,17 @@ def run_game(
                         player_history,
                         dev_tools.recording,
                         movable_manager.copy_state(),
+                        grab_dir,
                     )
                     print("[DEATH] Killed by exit poison! (Z = undo, L = load)")
                     load_level(current_idx, clear_history=False)
                     continue
 
                 movable_state_before = movable_manager.copy_state()
-                result = movable_manager.try_push(
+                result = movable_manager.try_move(
                     player_pos,
                     move,
+                    grab_dir if (grab_enabled and shift_held) else None,
                     layout.grid_cols,
                     layout.grid_rows,
                     walls_data,
@@ -273,6 +306,7 @@ def run_game(
                         player_history,
                         dev_tools.recording,
                         movable_state_before,
+                        grab_dir,
                     )
                     print("[DEATH] Killed by poison! (Z = undo, L = load)")
                     load_level(current_idx, clear_history=False)
@@ -289,6 +323,7 @@ def run_game(
                             player_history,
                             dev_tools.recording,
                             movable_state_before,
+                            grab_dir,
                         )
                         print("[DEATH] Killed by entry poison! (Z = undo, L = load)")
                         load_level(current_idx, clear_history=False)
@@ -300,6 +335,7 @@ def run_game(
                         player_history,
                         dev_tools.recording,
                         movable_state_before,
+                        grab_dir,
                     )
                     player_pos = list(target)
                     if result.moves_made:
@@ -334,6 +370,10 @@ def run_game(
         if not game_running:
             break
 
+        keys_frame = pygame.key.get_pressed()
+        if grab_dir is not None and not (keys_frame[pygame.K_LSHIFT] or keys_frame[pygame.K_RSHIFT]):
+            grab_dir = None
+
         render_level_to_surface(
             screen,
             game_surface,
@@ -350,6 +390,7 @@ def run_game(
             global_requirements=global_requirements,
             show_dev_coords=dev_tools.show_coords,
             editor_mode=editor_mode,
+            grabbing=(grab_dir is not None),
         )
 
         pygame.display.flip()

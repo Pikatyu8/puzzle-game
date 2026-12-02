@@ -9,23 +9,9 @@ from .geometry import (
     in_bounds,
     move_char_to_direction,
     opposite_side,
+    parse_bool,
     parse_sides,
 )
-
-
-def parse_bool(value, default: bool = False) -> bool:
-    """Safely parse boolean flags that may arrive as booleans or strings from JSON."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in ("true", "1", "yes"):
-            return True
-        if normalized in ("false", "0", "no", ""):
-            return False
-    if value is None:
-        return default
-    return bool(value)
 
 
 @dataclass
@@ -214,23 +200,121 @@ class MovableManager:
         result.moves_made = moves
         return result
 
-    def _try_push_group(
+    def try_grab(
         self,
-        group_id: int,
-        touched_pos: tuple[int, int],
+        player_pos,
+        move_char: str,
+        walls_data,
+        is_path_clear_func=None,
+    ) -> str | None:
+        """Attempt to grab an adjacent box in move_char's direction without stepping."""
+        clear_check = is_path_clear_func or is_path_clear
+        direction = move_char_to_direction(move_char)
+        if not direction:
+            return None
+
+        dx, dy = direction_delta(direction)
+        target_pos = (player_pos[0] + dx, player_pos[1] + dy)
+        if not self.has_object_at(target_pos):
+            return None
+
+        if not clear_check(tuple(player_pos), target_pos, walls_data):
+            return None
+
+        return direction
+
+    def try_move(
+        self,
+        player_pos,
+        move_char: str,
+        grab_dir: str | None,
+        grid_cols: int,
+        grid_rows: int,
+        walls_data,
+        poison_data,
+        is_path_clear_func=None,
+    ) -> MoveResult:
+        """Move player normally (try_push) or together with a currently grabbed box/group."""
+        clear_check = is_path_clear_func or is_path_clear
+        if not grab_dir:
+            return self.try_push(
+                player_pos, move_char, grid_cols, grid_rows, walls_data, poison_data, clear_check
+            )
+
+        direction = move_char_to_direction(move_char)
+        if not direction:
+            return MoveResult()
+
+        gdx, gdy = direction_delta(grab_dir)
+        grab_pos = (player_pos[0] + gdx, player_pos[1] + gdy)
+        grabbed_obj = self.get_at(grab_pos)
+        if not grabbed_obj or direction == grab_dir:
+            return self.try_push(
+                player_pos, move_char, grid_cols, grid_rows, walls_data, poison_data, clear_check
+            )
+
+        dx, dy = direction_delta(direction)
+        player_next = (player_pos[0] + dx, player_pos[1] + dy)
+        result = MoveResult(target_pos=player_next)
+
+        if not in_bounds(player_next, grid_cols, grid_rows):
+            result.out_of_bounds = True
+            return result
+
+        if not clear_check(tuple(player_pos), player_next, poison_data):
+            result.hit_poison = True
+            return result
+
+        if not clear_check(tuple(player_pos), player_next, walls_data):
+            result.blocked_by_wall = True
+            return result
+
+        moving_positions = (
+            self.get_group_positions(grabbed_obj.group_id)
+            if grabbed_obj.group_id is not None
+            else {grab_pos}
+        )
+
+        occupant = self.get_at(player_next)
+        if occupant and player_next not in moving_positions:
+            result.blocked_by_box = True
+            return result
+
+        box_check = self._can_move_positions_atomic(
+            moving_positions,
+            direction,
+            grid_cols,
+            grid_rows,
+            walls_data,
+            poison_data,
+            clear_check,
+            forbidden_destinations={player_next},
+        )
+        if not box_check.can_move:
+            box_check.target_pos = player_next
+            return box_check
+
+        result.moves_made = self._apply_position_moves(moving_positions, direction)
+        result.can_move = True
+        return result
+
+    def _can_move_positions_atomic(
+        self,
+        positions: set[tuple[int, int]],
         direction: str,
         cols: int,
         rows: int,
         walls_data,
         poison_data,
         is_path_clear_func,
+        forbidden_destinations: set[tuple[int, int]] | None = None,
     ) -> MoveResult:
-        """Attempt to move an entire connected group atomically."""
-        result = MoveResult(target_pos=touched_pos)
+        """Validate that every box position in positions can move one step atomically."""
         dx, dy = direction_delta(direction)
-        group_positions = self.get_group_positions(group_id)
+        blocked_targets = forbidden_destinations or set()
+        result = MoveResult()
 
-        for pos in group_positions:
+        for pos in positions:
             new_pos = (pos[0] + dx, pos[1] + dy)
 
             if not in_bounds(new_pos, cols, rows):
@@ -247,14 +331,29 @@ class MovableManager:
                 result.blocked_by_box = True
                 return result
 
-            target_obj = self.get_at(new_pos)
-            if target_obj and new_pos not in group_positions:
+            if new_pos in blocked_targets:
                 result.blocked_by_box = True
                 return result
 
+            target_obj = self.get_at(new_pos)
+            if target_obj and new_pos not in positions:
+                result.blocked_by_box = True
+                return result
+
+        result.can_move = True
+        return result
+
+    def _apply_position_moves(
+        self,
+        positions: set[tuple[int, int]],
+        direction: str,
+    ) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+        """Atomically move all objects in positions one step along direction."""
+        dx, dy = direction_delta(direction)
         moves = []
         moved_objects = {}
-        for pos in group_positions:
+
+        for pos in positions:
             moved_obj = self.objects.pop(pos)
             new_pos = (pos[0] + dx, pos[1] + dy)
             moved_obj.pos = new_pos
@@ -262,9 +361,30 @@ class MovableManager:
             moves.append((pos, new_pos))
 
         self.objects.update(moved_objects)
-        result.can_move = True
-        result.moves_made = moves
-        return result
+        return moves
+
+    def _try_push_group(
+        self,
+        group_id: int,
+        touched_pos: tuple[int, int],
+        direction: str,
+        cols: int,
+        rows: int,
+        walls_data,
+        poison_data,
+        is_path_clear_func,
+    ) -> MoveResult:
+        """Attempt to move an entire connected group atomically."""
+        group_positions = self.get_group_positions(group_id)
+        check = self._can_move_positions_atomic(
+            group_positions, direction, cols, rows, walls_data, poison_data, is_path_clear_func
+        )
+        check.target_pos = touched_pos
+        if not check.can_move:
+            return check
+
+        check.moves_made = self._apply_position_moves(group_positions, direction)
+        return check
 
     def _collect_push_chain(
         self,
