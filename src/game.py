@@ -1,0 +1,416 @@
+"""Main game loop and CLI launcher."""
+
+import sys
+
+import pygame
+
+from . import editor
+from .barriers import is_entry_blocked, is_exit_blocked, is_path_clear
+from .conditions import (
+    check_all_conditions,
+    get_condition_cells,
+    get_condition_requirements,
+)
+from .config import (
+    COLOR_BG,
+    COLOR_POISON,
+    COLOR_WALL,
+    DEFAULT_GRID_COLS,
+    DEFAULT_GRID_ROWS,
+    FPS,
+    MAIN_LEVELS_FILENAME,
+    SIDE_PANEL_WIDTH,
+    UNDO_HISTORY_LIMIT,
+    USER_LEVELS_FILENAME,
+)
+from .dev_tools import DevTools
+from .geometry import move_char_to_direction
+from .level_loader import calculate_target_pos, load_levels_from_file, process_level_data
+from .movable import MovableManager, parse_movable_data
+from .paths import get_level_file_path
+from .renderer import (
+    GridLayout,
+    compute_grid_layout,
+    draw_barriers,
+    draw_condition_hints,
+    draw_dev_coords,
+    draw_editor_indicator,
+    draw_global_requirements,
+    draw_grid,
+    draw_movable_objects,
+    draw_player,
+    draw_requirements,
+    draw_step_numbers,
+    draw_target_cell,
+    get_font,
+)
+from .savestates import StateManager
+
+
+def run_game(
+    levels: list[dict],
+    selected_idx: int,
+    hints_enabled: bool = False,
+    edit_mode_enabled: bool = False,
+) -> None:
+    """Run the Pygame main loop starting at selected_idx."""
+    del hints_enabled  # Preserved in signature for future hint rendering.
+
+    if not levels:
+        print("[CRITICAL] No levels loaded.")
+        sys.exit(1)
+
+    pygame.init()
+    pygame.font.init()
+
+    info = pygame.display.Info()
+    screen_w, screen_h = info.current_w, info.current_h
+
+    game_running = True
+    current_idx = selected_idx
+    editor_mode = edit_mode_enabled
+
+    screen: pygame.Surface | None = None
+    game_surface: pygame.Surface | None = None
+    layout: GridLayout | None = None
+
+    player_pos = [0, 0]
+    player_history: list[str] = []
+    path_positions: list[tuple[int, int]] = []
+    target_grid_pos: tuple[int, int] | None = None
+
+    level_conditions: list[dict] = []
+    condition_cells: list[tuple[int, int]] = []
+    poison_data = []
+    walls_data = []
+    level_requirements: dict = {}
+    global_requirements: list[dict] = []
+    show_requirements = True
+
+    movable_manager = MovableManager()
+    state_manager = StateManager(max_history=UNDO_HISTORY_LIMIT)
+    dev_tools = DevTools()
+    clock = pygame.time.Clock()
+
+    dev_tools.start_console_thread(
+        is_running_func=lambda: game_running,
+        get_path_func=lambda: path_positions,
+    )
+
+    def load_level(idx: int, clear_history: bool = True) -> None:
+        nonlocal screen, game_surface, layout
+        nonlocal player_pos, player_history, path_positions, target_grid_pos
+        nonlocal level_conditions, condition_cells, poison_data, walls_data
+        nonlocal level_requirements, global_requirements, show_requirements, movable_manager
+
+        lvl = levels[idx]
+        cols, rows = lvl.get("grid", (DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS))
+        layout = compute_grid_layout(cols, rows, screen_w, screen_h)
+
+        screen = pygame.display.set_mode((layout.window_w, layout.window_h))
+        game_surface = pygame.Surface((layout.grid_w + 1, layout.grid_h + 1), pygame.SRCALPHA)
+
+        player_pos = list(lvl["start"])
+        player_history = []
+        dev_tools.clear_recording()
+        path_positions = [tuple(player_pos)]
+
+        if clear_history:
+            state_manager.reset()
+            print("[RESET] Full reset")
+        else:
+            print("[RESET] Soft reset")
+
+        poison_data = lvl.get("poison", [])[:]
+        walls_data = lvl.get("walls", [])[:]
+
+        if "movable" in lvl:
+            movable_manager = parse_movable_data(lvl.get("movable", []))
+        else:
+            movable_manager.clear()
+
+        show_requirements = True
+        level_requirements, global_requirements = get_condition_requirements(lvl, cols, rows)
+        level_conditions = list(lvl.get("conditions", []))
+        condition_cells = get_condition_cells(lvl, cols, rows)
+
+        if lvl.get("type") == "sequence" and "ans" in lvl:
+            ans_moves = lvl.get("ans", "")
+            target_grid_pos = calculate_target_pos(lvl["start"], ans_moves, cols, rows)
+            if not any(c.get("check") == "sequence" for c in level_conditions):
+                level_conditions.append({"check": "sequence", "moves": ans_moves, "mode": "exact"})
+            if not any(c.get("check") == "end_at" for c in level_conditions):
+                level_conditions.append({"check": "end_at", "cells": [list(target_grid_pos)]})
+        else:
+            target_grid_pos = None
+
+        name = lvl.get("name", f"Level {idx + 1}")
+        mode_prefix = "[EDIT] " if editor_mode else ""
+        pygame.display.set_caption(f"{mode_prefix}{name} ({cols}x{rows})")
+
+    def restore_snapshot(data: dict) -> None:
+        nonlocal player_pos, path_positions, player_history, show_requirements
+        player_pos = data["pos"]
+        path_positions = data["path"]
+        player_history = data["hist"]
+        dev_tools.set_recording(data["dev"])
+        movable_manager.restore_state(data.get("movable"))
+        if len(path_positions) > 1:
+            show_requirements = False
+
+    load_level(current_idx, clear_history=True)
+
+    while game_running:
+        assert layout is not None and screen is not None and game_surface is not None
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                game_running = False
+                continue
+
+            if event.type != pygame.KEYDOWN:
+                continue
+
+            keys = pygame.key.get_pressed()
+            if keys[pygame.K_F9] and keys[pygame.K_F11]:
+                dev_tools.grant_access()
+
+            if event.key == pygame.K_r:
+                full_reset = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
+                load_level(current_idx, clear_history=full_reset)
+                continue
+
+            if event.key == pygame.K_x:
+                show_requirements = not show_requirements
+                continue
+
+            if event.key == pygame.K_RETURN and editor_mode:
+                new_levels = editor.reload_edit_level(process_level_data)
+                if new_levels:
+                    levels = new_levels
+                    current_idx = 0
+                    load_level(current_idx, clear_history=True)
+                continue
+
+            if event.key == pygame.K_s:
+                state_manager.save_manual(
+                    player_pos,
+                    path_positions,
+                    player_history,
+                    dev_tools.recording,
+                    movable_manager.copy_state(),
+                )
+                continue
+
+            if event.key == pygame.K_l:
+                data = state_manager.load_manual()
+                if data:
+                    restore_snapshot(data)
+                continue
+
+            if event.key == pygame.K_z:
+                data = state_manager.pop()
+                if data:
+                    restore_snapshot(data)
+                continue
+
+            move = None
+            if event.key == pygame.K_UP:
+                move = "u"
+            elif event.key == pygame.K_DOWN:
+                move = "d"
+            elif event.key == pygame.K_LEFT:
+                move = "l"
+            elif event.key == pygame.K_RIGHT:
+                move = "r"
+
+            if move:
+                if show_requirements and len(path_positions) == 1:
+                    show_requirements = False
+
+                move_dir = move_char_to_direction(move)
+                assert move_dir is not None
+
+                if is_exit_blocked(player_pos, move_dir, poison_data):
+                    state_manager.push(
+                        player_pos,
+                        path_positions,
+                        player_history,
+                        dev_tools.recording,
+                        movable_manager.copy_state(),
+                    )
+                    print("[DEATH] Killed by exit poison! (Z = undo, L = load)")
+                    load_level(current_idx, clear_history=False)
+                    continue
+
+                movable_state_before = movable_manager.copy_state()
+                result = movable_manager.try_push(
+                    player_pos,
+                    move,
+                    layout.grid_cols,
+                    layout.grid_rows,
+                    walls_data,
+                    poison_data,
+                    is_path_clear,
+                )
+
+                if result.hit_poison:
+                    state_manager.push(
+                        player_pos,
+                        path_positions,
+                        player_history,
+                        dev_tools.recording,
+                        movable_state_before,
+                    )
+                    print("[DEATH] Killed by poison! (Z = undo, L = load)")
+                    load_level(current_idx, clear_history=False)
+                    continue
+
+                if result.can_move and result.target_pos is not None:
+                    target = result.target_pos
+                    if is_entry_blocked(
+                        target, move_dir, poison_data, layout.grid_cols, layout.grid_rows
+                    ):
+                        state_manager.push(
+                            player_pos,
+                            path_positions,
+                            player_history,
+                            dev_tools.recording,
+                            movable_state_before,
+                        )
+                        print("[DEATH] Killed by entry poison! (Z = undo, L = load)")
+                        load_level(current_idx, clear_history=False)
+                        continue
+
+                    state_manager.push(
+                        player_pos,
+                        path_positions,
+                        player_history,
+                        dev_tools.recording,
+                        movable_state_before,
+                    )
+                    player_pos = list(target)
+                    if result.moves_made:
+                        print(f"[BOX] Moved {len(result.moves_made)} object(s)")
+
+                player_history.append(move)
+                dev_tools.record_move(move)
+                path_positions.append(tuple(player_pos))
+
+                if check_all_conditions(
+                    level_conditions,
+                    path_positions,
+                    player_pos,
+                    layout.grid_cols,
+                    layout.grid_rows,
+                    player_history,
+                ):
+                    if dev_tools.disable_victory:
+                        print("[DEV] Victory check is disabled.")
+                    else:
+                        print(f"[WIN] Level {current_idx + 1} completed!")
+                        if editor_mode:
+                            print("[EDITOR] Completed! R = reset, Enter = reload file.")
+                        else:
+                            current_idx += 1
+                            if current_idx < len(levels):
+                                load_level(current_idx, clear_history=True)
+                            else:
+                                print("\n[GAME] ALL LEVELS COMPLETED!")
+                                game_running = False
+
+        if not game_running:
+            break
+
+        screen.fill(COLOR_BG)
+        game_surface.fill(COLOR_BG)
+
+        is_preview = show_requirements and bool(level_requirements or global_requirements)
+
+        draw_condition_hints(game_surface, condition_cells, layout.cell_size)
+        draw_target_cell(game_surface, target_grid_pos, layout.cell_size)
+        draw_grid(game_surface, layout.grid_w, layout.grid_h, layout.cell_size)
+        draw_barriers(game_surface, walls_data, COLOR_WALL, layout.cell_size)
+        draw_barriers(game_surface, poison_data, COLOR_POISON, layout.cell_size)
+
+        if not is_preview:
+            draw_step_numbers(game_surface, path_positions, layout.cell_size)
+
+        draw_movable_objects(game_surface, movable_manager, layout.cell_size, dim=is_preview)
+        draw_player(game_surface, player_pos, layout.cell_size, dim=is_preview)
+
+        if show_requirements and level_requirements:
+            draw_requirements(game_surface, level_requirements, layout.cell_size)
+
+        if dev_tools.show_coords:
+            draw_dev_coords(game_surface, layout.grid_cols, layout.grid_rows, layout.cell_size)
+
+        screen.blit(game_surface, (layout.offset_x, layout.offset_y))
+
+        if show_requirements and global_requirements:
+            req_font = get_font(max(12, layout.cell_size // 4), bold=True)
+            draw_global_requirements(
+                screen,
+                global_requirements,
+                req_font,
+                layout.window_w - SIDE_PANEL_WIDTH,
+            )
+
+        if editor_mode:
+            draw_editor_indicator(screen, layout.window_w - SIDE_PANEL_WIDTH, layout.window_h)
+
+        pygame.display.flip()
+        clock.tick(FPS)
+
+    pygame.quit()
+    sys.exit()
+
+
+def main() -> None:
+    """CLI menu to select game mode and starting level."""
+    print("\n" + "=" * 50)
+    print("          GRID PUZZLE GAME")
+    print("=" * 50)
+    print("\nSelect mode:")
+    print(f"  1 - Load level_files/{MAIN_LEVELS_FILENAME} (main levels)")
+    print(f"  2 - Load level_files/{USER_LEVELS_FILENAME} (user levels)")
+    print("  3 - Editor mode (level_files/edit_user_level.json)\n")
+
+    mode = input("Your choice (1/2/3): ").strip()
+
+    if mode == "3":
+        editor.print_editor_help()
+        levels = editor.reload_edit_level(process_level_data)
+        if levels:
+            run_game(levels, 0, hints_enabled=True, edit_mode_enabled=True)
+        else:
+            print("[ERROR] Could not start editor mode.")
+            sys.exit(1)
+        return
+
+    levels = None
+    if mode == "2":
+        user_path = get_level_file_path(USER_LEVELS_FILENAME, is_internal=False)
+        if user_path.exists():
+            levels = load_levels_from_file(USER_LEVELS_FILENAME, is_internal=False)
+        if not levels:
+            levels = load_levels_from_file(MAIN_LEVELS_FILENAME, is_internal=True)
+    else:
+        levels = load_levels_from_file(MAIN_LEVELS_FILENAME, is_internal=True)
+
+    if not levels:
+        print("[ERROR] No levels available.")
+        sys.exit(1)
+
+    hints = input("Enable hints? (y/n): ").strip().lower() in ("y", "yes")
+    print(f"\nLevels available: {len(levels)}")
+    for i, lvl in enumerate(levels):
+        print(f"  {i + 1}. {lvl.get('name', f'Level {i + 1}')}")
+
+    try:
+        choice = input(f"\nSelect level (1-{len(levels)}): ").strip()
+        idx = int(choice) - 1 if choice else 0
+        clamped_idx = max(0, min(idx, len(levels) - 1))
+        run_game(levels, clamped_idx, hints_enabled=hints)
+    except ValueError:
+        run_game(levels, 0, hints_enabled=hints)
