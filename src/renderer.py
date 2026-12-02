@@ -254,6 +254,8 @@ def draw_barriers(surface: pygame.Surface, barriers_data, color: tuple[int, int,
             elif side == RIGHT:
                 dx = offset if b_type == "outer" else -offset
                 pts = [(mid_x + dx, mid_y), (mid_x, mid_y - 4), (mid_x, mid_y + 4)]
+            else:
+                continue
             pygame.draw.polygon(surface, color, pts)
 
 

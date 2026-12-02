@@ -265,9 +265,11 @@ def check_condition(
         for pos in path:
             visit_counts[pos] = visit_counts.get(pos, 0) + 1
 
-        if cond.get("min") is not None or cond.get("max") is not None:
-            min_c = cond.get("min") if cond.get("min") is not None else 0
-            max_c = cond.get("max") if cond.get("max") is not None else 999999
+        raw_min = cond.get("min")
+        raw_max = cond.get("max")
+        if raw_min is not None or raw_max is not None:
+            min_c = int(raw_min) if raw_min is not None else 0
+            max_c = int(raw_max) if raw_max is not None else 999999
             if match == "any":
                 return any(min_c <= visit_counts.get(c, 0) <= max_c for c in cells)
             return all(min_c <= visit_counts.get(c, 0) <= max_c for c in cells)
@@ -409,8 +411,8 @@ def get_condition_requirements(level_data: dict, cols: int, rows: int) -> tuple[
     global_reqs: list[dict] = []
 
     def add_req(cell: tuple[int, int], text: str, req_type: str = "normal") -> None:
-        cell = tuple(cell)
-        requirements.setdefault(cell, []).append({"text": str(text), "type": req_type})
+        cell_pos: tuple[int, int] = (int(cell[0]), int(cell[1]))
+        requirements.setdefault(cell_pos, []).append({"text": str(text), "type": req_type})
 
     def add_global(text: str, req_type: str = "global") -> None:
         global_reqs.append({"text": str(text), "type": req_type})
@@ -430,9 +432,11 @@ def get_condition_requirements(level_data: dict, cols: int, rows: int) -> tuple[
             return
 
         if check == "visit":
-            if cond.get("min") is not None or cond.get("max") is not None:
-                min_c = cond.get("min") if cond.get("min") is not None else 0
-                max_c = cond.get("max") if cond.get("max") is not None else 999999
+            raw_min = cond.get("min")
+            raw_max = cond.get("max")
+            if raw_min is not None or raw_max is not None:
+                min_c = int(raw_min) if raw_min is not None else 0
+                max_c = int(raw_max) if raw_max is not None else 999999
                 if max_c >= 999999:
                     text = f"≥{min_c}"
                 elif min_c <= 0:

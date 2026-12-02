@@ -283,7 +283,7 @@ def is_path_clear(
     if not barriers_data:
         return True
 
-    move_dir = get_step_direction(tuple(current_pos), tuple(next_pos))
+    move_dir = get_step_direction(to_coord(current_pos), to_coord(next_pos))
     if not move_dir:
         return True
 

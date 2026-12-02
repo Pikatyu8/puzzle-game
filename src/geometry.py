@@ -1,6 +1,6 @@
 """Grid coordinates, directions, sides, and unified cell-selector utilities."""
 
-from typing import Iterable
+from typing import Iterable, TypeGuard
 
 UP = "up"
 DOWN = "down"
@@ -61,7 +61,7 @@ MOVE_ARROWS = {
 NAMED_CELL_PRESETS = ("corners", "edges", "center")
 
 
-def _is_number(value) -> bool:
+def _is_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 

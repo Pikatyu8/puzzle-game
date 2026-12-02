@@ -76,7 +76,7 @@ class DevTools:
                     if not is_running_func():
                         break
                     self.handle_command(cmd, get_path_func())
-                except EOFError:
+                except (EOFError, RuntimeError, OSError):
                     break
 
         thread = threading.Thread(target=_listener, daemon=True)

@@ -30,7 +30,7 @@ from .level_schema import (
     set_value_at_path,
 )
 from .movable import parse_movable_data
-from .paths import ensure_external_level_dir, get_level_file_path
+from .paths import build_launch_command, ensure_external_level_dir, get_external_root, get_level_file_path
 from .renderer import (
     compute_preview_layout,
     ensure_font_init,
@@ -1219,7 +1219,11 @@ class VisualLevelEditor:
 
     def _render_preview_now(self) -> None:
         self._preview_after_id = None
-        if not self._is_preview_open() or self.preview_canvas is None:
+        if (
+            self.preview_win is None
+            or not self.preview_win.winfo_exists()
+            or self.preview_canvas is None
+        ):
             return
 
         if not self.data:
@@ -1416,10 +1420,8 @@ class VisualLevelEditor:
         if not self._write_json(edit_path):
             return
         try:
-            subprocess.Popen(
-                [sys.executable, "-m", "src.game", "--edit-direct"],
-                cwd=str(edit_path.parent.parent),
-            )
+            cmd = build_launch_command("src.game", "--edit-direct")
+            subprocess.Popen(cmd, cwd=str(get_external_root()))
             self.status_var.set("Launched game in Editor Mode")
         except Exception as exc:
             messagebox.showerror("Launch Failed", f"Could not start game:\n{exc}")

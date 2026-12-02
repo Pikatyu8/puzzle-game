@@ -20,9 +20,14 @@ def get_bundle_root() -> Path:
     return get_project_root()
 
 
+def is_frozen() -> bool:
+    """Return True when running inside a PyInstaller (or similar) frozen bundle."""
+    return bool(getattr(sys, "frozen", False))
+
+
 def get_external_root() -> Path:
     """Return the base directory for user-editable external files."""
-    if getattr(sys, "frozen", False):
+    if is_frozen():
         return Path(sys.executable).resolve().parent
     return get_project_root()
 
@@ -37,7 +42,19 @@ def get_level_file_path(filename: str, is_internal: bool = True) -> Path:
     """Resolve a level filename inside level_files/ unless an absolute path is given."""
     if os.path.isabs(filename):
         return Path(filename)
-    return get_level_files_dir(is_internal=is_internal) / filename
+    primary = get_level_files_dir(is_internal=is_internal) / filename
+    if is_internal and is_frozen() and not primary.exists():
+        external_fallback = get_level_files_dir(is_internal=False) / filename
+        if external_fallback.exists():
+            return external_fallback
+    return primary
+
+
+def build_launch_command(module_name: str, frozen_flag: str, *extra_args: str) -> list[str]:
+    """Build a subprocess command that works both from Python source and PyInstaller .exe."""
+    if is_frozen():
+        return [sys.executable, frozen_flag, *extra_args]
+    return [sys.executable, "-m", module_name, *extra_args]
 
 
 def ensure_external_level_dir() -> Path:

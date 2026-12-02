@@ -27,7 +27,7 @@ from .dev_tools import DevTools
 from .geometry import move_char_to_direction
 from .level_loader import calculate_target_pos, load_levels_from_file, process_level_data
 from .movable import MovableManager, parse_movable_data
-from .paths import get_level_file_path, get_project_root
+from .paths import build_launch_command, get_external_root, get_level_file_path
 from .renderer import (
     GridLayout,
     compute_grid_layout,
@@ -38,11 +38,10 @@ from .savestates import StateManager
 
 def _spawn_visual_editor(initial_file: str | None = None) -> None:
     """Launch the Tkinter visual level editor in a separate OS process/window."""
-    cmd = [sys.executable, "-m", "src.visual_editor"]
-    if initial_file:
-        cmd.append(initial_file)
+    extra_args = (initial_file,) if initial_file else ()
+    cmd = build_launch_command("src.visual_editor", "--visual-editor", *extra_args)
     try:
-        subprocess.Popen(cmd, cwd=str(get_project_root()))
+        subprocess.Popen(cmd, cwd=str(get_external_root()))
         print("[EDITOR] Opened Visual Level Editor window.")
     except Exception as exc:
         print(f"[ERROR] Failed to launch Visual Level Editor: {exc}")
@@ -117,7 +116,7 @@ def run_game(
         player_pos = list(lvl["start"])
         player_history = []
         dev_tools.clear_recording()
-        path_positions = [tuple(player_pos)]
+        path_positions = [(player_pos[0], player_pos[1])]
         grab_dir = None
         grab_enabled = bool(lvl.get("gamemodes", {}).get("grab_boxes", False))
 
@@ -343,7 +342,7 @@ def run_game(
 
                 player_history.append(move)
                 dev_tools.record_move(move)
-                path_positions.append(tuple(player_pos))
+                path_positions.append((player_pos[0], player_pos[1]))
 
                 if check_all_conditions(
                     level_conditions,
@@ -402,6 +401,16 @@ def run_game(
 
 def main() -> None:
     """CLI menu to select game mode and starting level."""
+    if "--visual-editor" in sys.argv:
+        from .visual_editor import launch_visual_editor
+
+        flag_idx = sys.argv.index("--visual-editor")
+        arg_file = None
+        if flag_idx + 1 < len(sys.argv) and not sys.argv[flag_idx + 1].startswith("--"):
+            arg_file = sys.argv[flag_idx + 1]
+        launch_visual_editor(initial_file=arg_file)
+        return
+
     if "--edit-direct" in sys.argv:
         editor.print_editor_help()
         levels = editor.reload_edit_level(process_level_data)
