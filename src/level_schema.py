@@ -181,6 +181,7 @@ def create_empty_movable() -> dict:
         "connected": False,
         "can_push_others": True,
         "can_be_pushed_by_box": True,
+        "can_grapple": True,
     }
 
 
@@ -598,7 +599,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         name="movable_item",
         value_type="dict",
         description="Pushable box or connected group definition.",
-        optional_children=("cells", "blocked_push_from", "connected", "can_push_others", "can_be_pushed_by_box"),
+        optional_children=("cells", "blocked_push_from", "connected", "can_push_others", "can_be_pushed_by_box", "can_grapple"),
         default_factory=create_empty_movable,
     ),
     "blocked_push_from": FieldSpec(
@@ -629,6 +630,12 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         name="can_be_pushed_by_box",
         value_type="bool",
         description="If true, another box can push this box (if false, only the player can push it directly).",
+        default_factory=lambda: True,
+    ),
+    "can_grapple": FieldSpec(
+        name="can_grapple",
+        value_type="bool",
+        description="If true, the player can grab and drag this box using Shift when gamemodes.grab_boxes is enabled.",
         default_factory=lambda: True,
     ),
     "gamemodes": FieldSpec(

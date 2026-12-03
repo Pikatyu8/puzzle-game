@@ -38,6 +38,7 @@ class MovableObject:
         can_push: bool = True,
         can_be_pushed_by: bool = True,
         group_id: int | None = None,
+        can_grapple: bool = True,
     ):
         """
         Args:
@@ -46,12 +47,14 @@ class MovableObject:
             can_push: Whether this box can push other boxes ahead of it.
             can_be_pushed_by: Whether another box can push this box.
             group_id: Connected group identifier, or None if standalone.
+            can_grapple: Whether this box can be grabbed with Shift when grab_boxes is enabled.
         """
         self.pos = tuple(pos)
         self.blocked = set(blocked) if blocked else set()
         self.can_push = can_push
         self.can_be_pushed_by = can_be_pushed_by
         self.group_id = group_id
+        self.can_grapple = can_grapple
 
     def copy(self) -> "MovableObject":
         """Create an independent copy of this movable object."""
@@ -61,6 +64,7 @@ class MovableObject:
             self.can_push,
             self.can_be_pushed_by,
             self.group_id,
+            self.can_grapple,
         )
 
 
@@ -98,10 +102,11 @@ class MovableManager:
         can_push: bool = True,
         can_be_pushed_by: bool = True,
         group_id: int | None = None,
+        can_grapple: bool = True,
     ) -> None:
         """Register an object at the given position."""
         pos = tuple(pos)
-        obj = MovableObject(pos, blocked, can_push, can_be_pushed_by, group_id)
+        obj = MovableObject(pos, blocked, can_push, can_be_pushed_by, group_id, can_grapple)
         self.objects[pos] = obj
         self.initial_objects[pos] = obj.copy()
 
@@ -188,7 +193,8 @@ class MovableManager:
 
         dx, dy = direction_delta(direction)
         target_pos = (player_pos[0] + dx, player_pos[1] + dy)
-        if not self.has_object_at(target_pos):
+        obj = self.get_at(target_pos)
+        if obj is None or not obj.can_grapple:
             return None
 
         if not clear_check(tuple(player_pos), target_pos, walls_data):
@@ -439,6 +445,7 @@ def parse_movable_data(movable_list: list) -> MovableManager:
             item.get("can_be_pushed_by_box", item.get("can_be_pushed_by", True)),
             default=True,
         )
+        can_grapple = parse_bool(item.get("can_grapple", True), default=True)
         connected = parse_bool(item.get("connected", False), default=False)
 
         group_id = None
@@ -447,6 +454,6 @@ def parse_movable_data(movable_list: list) -> MovableManager:
             group_id = group_counter
 
         for cell in extract_target_cells(item):
-            manager.add_object(cell, blocked, can_push, can_be_pushed_by, group_id)
+            manager.add_object(cell, blocked, can_push, can_be_pushed_by, group_id, can_grapple)
 
     return manager

@@ -249,6 +249,7 @@ def inspect_level_data(
                             "connected",
                             "can_push_others",
                             "can_be_pushed_by_box",
+                            "can_grapple",
                             "blocked_push_from",
                             "cells",
                         ),
