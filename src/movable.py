@@ -1,5 +1,6 @@
 """Pure game logic for movable objects (boxes and connected groups)."""
 
+from collections import deque
 from dataclasses import dataclass, field
 
 from .barriers import is_path_clear
@@ -162,19 +163,7 @@ class MovableManager:
             result.blocked_by_box = True
             return result
 
-        if obj.group_id is not None:
-            return self._try_push_group(
-                obj.group_id,
-                target_pos,
-                direction,
-                grid_cols,
-                grid_rows,
-                walls_data,
-                poison_data,
-                clear_check,
-            )
-
-        chain = self._collect_push_chain(
+        return self._collect_push_wave(
             target_pos,
             direction,
             grid_cols,
@@ -183,22 +172,6 @@ class MovableManager:
             poison_data,
             clear_check,
         )
-
-        if chain is None:
-            result.blocked_by_box = True
-            return result
-
-        moves = []
-        for old_pos in reversed(chain):
-            moved_obj = self.objects.pop(old_pos)
-            new_pos = (old_pos[0] + dx, old_pos[1] + dy)
-            moved_obj.pos = new_pos
-            self.objects[new_pos] = moved_obj
-            moves.append((old_pos, new_pos))
-
-        result.can_move = True
-        result.moves_made = moves
-        return result
 
     def try_grab(
         self,
@@ -363,30 +336,16 @@ class MovableManager:
         self.objects.update(moved_objects)
         return moves
 
-    def _try_push_group(
-        self,
-        group_id: int,
-        touched_pos: tuple[int, int],
-        direction: str,
-        cols: int,
-        rows: int,
-        walls_data,
-        poison_data,
-        is_path_clear_func,
-    ) -> MoveResult:
-        """Attempt to move an entire connected group atomically."""
-        group_positions = self.get_group_positions(group_id)
-        check = self._can_move_positions_atomic(
-            group_positions, direction, cols, rows, walls_data, poison_data, is_path_clear_func
-        )
-        check.target_pos = touched_pos
-        if not check.can_move:
-            return check
+    def get_unit_positions(self, pos: tuple[int, int]) -> set[tuple[int, int]]:
+        """Return all positions belonging to the rigid unit at pos (group or single box)."""
+        obj = self.get_at(pos)
+        if obj is None:
+            return set()
+        if obj.group_id is not None:
+            return self.get_group_positions(obj.group_id)
+        return {pos}
 
-        check.moves_made = self._apply_position_moves(group_positions, direction)
-        return check
-
-    def _collect_push_chain(
+    def _collect_push_wave(
         self,
         start_pos: tuple[int, int],
         direction: str,
@@ -395,47 +354,54 @@ class MovableManager:
         walls_data,
         poison_data,
         is_path_clear_func,
-    ) -> list[tuple[int, int]] | None:
-        """Collect a line of standalone boxes to push; groups cannot be chained."""
+    ) -> MoveResult:
+        """Resolve pushing any combination of standalone boxes and connected groups."""
         dx, dy = direction_delta(direction)
-        chain = []
-        current_pos = start_pos
         push_side = opposite_side(direction)
 
-        while True:
-            obj = self.get_at(current_pos)
-            if not obj:
-                break
+        initial_unit = self.get_unit_positions(start_pos)
+        if not initial_unit:
+            return MoveResult(target_pos=start_pos, blocked_by_box=True)
 
-            if obj.group_id is not None and current_pos != start_pos:
-                return None
+        visited: set[tuple[int, int]] = set(initial_unit)
+        queue: deque[tuple[int, int]] = deque(initial_unit)
 
-            chain.append(current_pos)
-            next_pos = (current_pos[0] + dx, current_pos[1] + dy)
+        while queue:
+            pos = queue.popleft()
+            obj = self.get_at(pos)
+            if obj is None:
+                continue
+
+            next_pos = (pos[0] + dx, pos[1] + dy)
 
             if not in_bounds(next_pos, cols, rows):
-                return None
+                return MoveResult(out_of_bounds=True, blocked_by_box=True, target_pos=start_pos)
 
-            if not is_path_clear_func(current_pos, next_pos, walls_data):
-                return None
+            if not is_path_clear_func(pos, next_pos, walls_data):
+                return MoveResult(blocked_by_wall=True, blocked_by_box=True, target_pos=start_pos)
 
-            if not is_path_clear_func(current_pos, next_pos, poison_data):
-                return None
+            if not is_path_clear_func(pos, next_pos, poison_data):
+                return MoveResult(blocked_by_box=True, target_pos=start_pos)
 
             next_obj = self.get_at(next_pos)
-            if next_obj:
-                if next_obj.group_id is not None:
-                    return None
-                if not obj.can_push:
-                    return None
-                if not next_obj.can_be_pushed_by:
-                    return None
-                if push_side in next_obj.blocked:
-                    return None
+            if next_obj is not None:
+                same_group = obj.group_id is not None and next_obj.group_id == obj.group_id
+                if not same_group:
+                    if not obj.can_push:
+                        return MoveResult(blocked_by_box=True, target_pos=start_pos)
+                    if not next_obj.can_be_pushed_by:
+                        return MoveResult(blocked_by_box=True, target_pos=start_pos)
+                    if push_side in next_obj.blocked:
+                        return MoveResult(blocked_by_box=True, target_pos=start_pos)
 
-            current_pos = next_pos
+                    if next_pos not in visited:
+                        for unit_pos in self.get_unit_positions(next_pos):
+                            if unit_pos not in visited:
+                                visited.add(unit_pos)
+                                queue.append(unit_pos)
 
-        return chain if chain else None
+        moves = self._apply_position_moves(visited, direction)
+        return MoveResult(can_move=True, moves_made=moves, target_pos=start_pos)
 
     def get_all_positions(self) -> list[tuple[int, int]]:
         """Return a list of all occupied box coordinates."""

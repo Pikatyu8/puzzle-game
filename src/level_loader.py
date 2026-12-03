@@ -25,11 +25,16 @@ def parse_ascii_layout(level_data: dict) -> None:
         return
 
     layout = level_data["layout"]
+    if not layout:
+        return
+
     cols = max((len(row) for row in layout), default=0)
     rows = len(layout)
-    level_data["grid"] = (cols, rows)
+    if cols > 0 and rows > 0:
+        level_data["grid"] = (cols, rows)
 
     level_data.setdefault("walls", [])
+    level_data.setdefault("poison", [])
     level_data.setdefault("movable", [])
     level_data.setdefault("conditions", [])
 
@@ -43,6 +48,8 @@ def parse_ascii_layout(level_data: dict) -> None:
                 level_data["start"] = (x, y)
             elif char == "#":
                 level_data["walls"].append({"cell": [x, y], "sides": "all", "type": "both"})
+            elif char == "!":
+                level_data["poison"].append({"cell": [x, y], "sides": "all", "type": "both"})
             elif char == "~":
                 level_data["conditions"].append({"check": "visit", "cells": [[x, y]], "count": 0})
             elif char == "X":
@@ -51,9 +58,11 @@ def parse_ascii_layout(level_data: dict) -> None:
                 level_data["conditions"].append(
                     {"check": "visit", "cells": [[x, y]], "count": 1, "operator": ">="}
                 )
+            elif char == "C":
+                level_data["conditions"].append({"check": "at_steps", "cells": [[x, y]], "step": 1})
             elif char == "$":
                 level_data["movable"].append({"cell": [x, y]})
-            elif char.isalpha() and char not in ("S", "X", "V"):
+            elif char.isalpha() and char not in ("S", "X", "V", "C"):
                 groups.setdefault(char, []).append([x, y])
 
     for cells in groups.values():

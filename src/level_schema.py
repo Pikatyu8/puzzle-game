@@ -295,7 +295,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     "layout": FieldSpec(
         name="layout",
         value_type="list",
-        description="Optional ASCII grid strings where S=start, #=wall, ~=avoid, X=end_at, V=visit, $=box, letters=connected box group.",
+        description="Optional ASCII grid strings: S=start, #=wall, !=poison, ~=avoid, X=end_at, V=visit, C=other condition, $=box, other letters=connected box group.",
         default_factory=list,
     ),
     "conditions": FieldSpec(

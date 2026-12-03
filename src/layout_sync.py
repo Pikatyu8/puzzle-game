@@ -1,0 +1,702 @@
+"""Bidirectional ASCII layout sync and per-cell inspection API for the visual editor."""
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from .barriers import BarrierParser
+from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS
+from .geometry import (
+    ALL_SIDES,
+    extract_target_cells,
+    is_coord,
+    parse_bool,
+    parse_grid_dims,
+    parse_sides,
+    resolve_cell_selector,
+    to_coord,
+)
+from .level_schema import create_empty_condition, create_empty_movable
+
+# Uppercase letters excluding reserved markers S (start), X (end_at), V (visit), C (other conditions)
+GROUP_LETTERS = "ABDEFGHIJKLMNOPQRTUWYZabdefghijklmnopqrtuwyz"
+
+
+@dataclass
+class CellEntityRef:
+    """Reference linking a visual grid cell back to a specific JSON node."""
+
+    symbol: str
+    category: str  # "start", "walls", "poison", "movable", "conditions"
+    tree_path: tuple
+    item_ref: dict | list | None
+    label: str
+    focus_properties: tuple[str, ...] = ()
+    group_key: tuple[str, int] | None = None
+    sub_path: tuple | None = None
+
+
+@dataclass
+class LayoutSnapshot:
+    """Computed ASCII grid, per-cell entity references, and connected group positions."""
+
+    cols: int
+    rows: int
+    cell_entries: dict[tuple[int, int], list[CellEntityRef]] = field(default_factory=dict)
+    cell_symbol: dict[tuple[int, int], str] = field(default_factory=dict)
+    group_cells: dict[tuple[str, int], set[tuple[int, int]]] = field(default_factory=dict)
+    group_letters: dict[int, str] = field(default_factory=dict)
+    lines: list[str] = field(default_factory=list)
+
+
+def _format_sides_summary(sides: set[str]) -> str:
+    if set(ALL_SIDES).issubset(sides):
+        return "all"
+    ordered = [s for s in ALL_SIDES if s in sides]
+    return ", ".join(ordered) if ordered else "none"
+
+
+def _resolve_condition_cells_raw(cond: dict, cols: int, rows: int) -> list[tuple[int, int]]:
+    if any(k in cond for k in ("cell", "range", "ranges")):
+        return extract_target_cells(cond, include_cells_list=True, grid_cols=cols, grid_rows=rows)
+    return resolve_cell_selector(cond.get("cells"), cols, rows)
+
+
+def _inspect_condition(
+    cond: dict,
+    cond_path: tuple,
+    cols: int,
+    rows: int,
+    cell_entries: dict[tuple[int, int], list[CellEntityRef]],
+) -> None:
+    check = cond.get("check", "")
+    if check == "group":
+        for sub_idx, sub_item in enumerate(cond.get("items", []) or []):
+            if isinstance(sub_item, dict):
+                _inspect_condition(sub_item, cond_path + ("items", sub_idx), cols, rows, cell_entries)
+        return
+
+    if check == "no_revisit":
+        key = "except_cells" if "except_cells" in cond else "except"
+        cells = resolve_cell_selector(cond.get(key), cols, rows)
+        for pos in cells:
+            cell_entries.setdefault(pos, []).append(
+                CellEntityRef(
+                    symbol="C",
+                    category="conditions",
+                    tree_path=cond_path,
+                    item_ref=cond,
+                    label=f"{_short_path_name(cond_path)} (no_revisit except)",
+                    focus_properties=("check", key),
+                    sub_path=cond_path + (key,),
+                )
+            )
+        return
+
+    cells = _resolve_condition_cells_raw(cond, cols, rows)
+    if not cells:
+        return
+
+    if check == "end_at":
+        sym = "X"
+        props = ("check", "cells")
+    elif check == "visit":
+        raw_count = cond.get("count")
+        raw_min = cond.get("min")
+        raw_max = cond.get("max")
+        if raw_count == 0 and raw_min is None and raw_max is None:
+            sym = "~"
+        else:
+            sym = "V"
+        props = ("check", "count", "operator", "min", "max", "match", "cells")
+    elif check == "at_steps":
+        sym = "C"
+        props = ("check", "rule", "step", "steps", "step_range", "step_expr", "match", "cells")
+    elif check == "consecutive":
+        sym = "C"
+        props = ("check", "count", "match", "cells")
+    elif check == "order":
+        sym = "C"
+        props = ("check", "cells")
+    else:
+        sym = "C"
+        props = ("check", "cells")
+
+    desc = f"{_short_path_name(cond_path)} ({check or 'condition'})"
+    for pos in cells:
+        cell_entries.setdefault(pos, []).append(
+            CellEntityRef(
+                symbol=sym,
+                category="conditions",
+                tree_path=cond_path,
+                item_ref=cond,
+                label=desc,
+                focus_properties=props,
+                sub_path=cond_path + ("cells",) if "cells" in cond else None,
+            )
+        )
+
+
+def _short_path_name(path: tuple) -> str:
+    parts = []
+    for p in path[1:]:
+        if isinstance(p, int):
+            if parts:
+                parts[-1] = f"{parts[-1]}[{p}]"
+            else:
+                parts.append(f"[{p}]")
+        else:
+            parts.append(str(p))
+    return ".".join(parts) if parts else "level"
+
+
+def inspect_level_data(
+    level_data: dict,
+    level_idx: int = 0,
+    letter_overrides: dict[int, str] | None = None,
+) -> LayoutSnapshot:
+    """Inspect a raw level dict and build cell mappings, connected groups, and ASCII lines."""
+    cols, rows = parse_grid_dims(level_data.get("grid"), (DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS))
+    cols = max(1, cols)
+    rows = max(1, rows)
+
+    cell_entries: dict[tuple[int, int], list[CellEntityRef]] = {}
+    group_cells: dict[tuple[str, int], set[tuple[int, int]]] = {}
+    group_letters: dict[int, str] = {}
+    used_letters: set[str] = set()
+
+    if letter_overrides:
+        for idx, letter in letter_overrides.items():
+            used_letters.add(letter)
+
+    # 1. Start position
+    raw_start = level_data.get("start")
+    if is_coord(raw_start):
+        s_pos = to_coord(raw_start)
+        cell_entries.setdefault(s_pos, []).append(
+            CellEntityRef(
+                symbol="S",
+                category="start",
+                tree_path=(level_idx, "start"),
+                item_ref=level_data,
+                label="start",
+                focus_properties=(),
+            )
+        )
+
+    # 2. Walls & Poison
+    for field_name, sym in (("walls", "#"), ("poison", "!")):
+        items = level_data.get(field_name, [])
+        if not isinstance(items, list):
+            continue
+        for idx, item in enumerate(items):
+            if not isinstance(item, (dict, list)):
+                continue
+            parsed = BarrierParser.parse_list([item])
+            pos_sides: dict[tuple[int, int], set[str]] = {}
+            for b in parsed:
+                pos_sides.setdefault(b.pos, set()).add(b.side)
+            for pos, sides in pos_sides.items():
+                cell_entries.setdefault(pos, []).append(
+                    CellEntityRef(
+                        symbol=sym,
+                        category=field_name,
+                        tree_path=(level_idx, field_name, idx),
+                        item_ref=item,
+                        label=f"{field_name}[{idx}] ({_format_sides_summary(sides)})",
+                        focus_properties=("sides", "blocks", "mode", "cells"),
+                    )
+                )
+
+    # 3. Movable objects
+    movables = level_data.get("movable", [])
+    if isinstance(movables, list):
+        for idx, item in enumerate(movables):
+            if not isinstance(item, dict):
+                continue
+            cells = extract_target_cells(item, grid_cols=cols, grid_rows=rows)
+            if not cells:
+                continue
+            connected = parse_bool(item.get("connected", False), default=False)
+            if connected:
+                letter = (letter_overrides or {}).get(idx)
+                if not letter:
+                    for ch in GROUP_LETTERS:
+                        if ch not in used_letters:
+                            letter = ch
+                            break
+                    if not letter:
+                        letter = "A"
+                used_letters.add(letter)
+                group_letters[idx] = letter
+                sym = letter
+                g_key: tuple[str, int] | None = ("movable", idx)
+                group_cells[g_key] = set(cells)
+                desc = f"movable[{idx}] (group '{letter}')"
+            else:
+                sym = "$"
+                g_key = None
+                desc = f"movable[{idx}] (box '$')"
+
+            for pos in cells:
+                cell_entries.setdefault(pos, []).append(
+                    CellEntityRef(
+                        symbol=sym,
+                        category="movable",
+                        tree_path=(level_idx, "movable", idx),
+                        item_ref=item,
+                        label=desc,
+                        focus_properties=(
+                            "connected",
+                            "can_push_others",
+                            "can_be_pushed_by_box",
+                            "blocked_push_from",
+                            "cells",
+                        ),
+                        group_key=g_key,
+                    )
+                )
+
+    # 4. Conditions
+    conditions = level_data.get("conditions", [])
+    if isinstance(conditions, list):
+        for idx, cond in enumerate(conditions):
+            if isinstance(cond, dict):
+                _inspect_condition(cond, (level_idx, "conditions", idx), cols, rows, cell_entries)
+
+    # Build display symbols and ASCII rows
+    cell_symbol: dict[tuple[int, int], str] = {}
+    lines: list[str] = []
+    for y in range(rows):
+        row_chars: list[str] = []
+        for x in range(cols):
+            entries = cell_entries.get((x, y), [])
+            if not entries:
+                cell_symbol[(x, y)] = "."
+                row_chars.append(".")
+            elif len(entries) == 1:
+                sym = entries[0].symbol
+                cell_symbol[(x, y)] = sym
+                row_chars.append(sym)
+            else:
+                cell_symbol[(x, y)] = "?"
+                row_chars.append("?")
+        lines.append("".join(row_chars))
+
+    return LayoutSnapshot(
+        cols=cols,
+        rows=rows,
+        cell_entries=cell_entries,
+        cell_symbol=cell_symbol,
+        group_cells=group_cells,
+        group_letters=group_letters,
+        lines=lines,
+    )
+
+
+def _add_crop_pos(cells_dict: dict, pos: tuple[int, int]) -> None:
+    """Subtract a single cell pos from a structured cells selector using 'crop'."""
+    coord = [pos[0], pos[1]]
+    crop = cells_dict.get("crop")
+    if crop is None:
+        cells_dict["crop"] = {"individual_cells": [coord]}
+        return
+
+    if isinstance(crop, dict):
+        if "from" in crop and "to" in crop:
+            if not (is_coord(crop["from"]) and is_coord(crop["to"])):
+                cells_dict["crop"] = {"individual_cells": [coord]}
+            else:
+                cells_dict["crop"] = {"individual_cells": [coord], "area": crop}
+            return
+        ind = crop.setdefault("individual_cells", [])
+        if coord not in ind:
+            ind.append(coord)
+        return
+
+    if isinstance(crop, list):
+        if coord not in crop:
+            crop.append(coord)
+
+
+def _remove_pos_from_cells_container(item: dict, pos: tuple[int, int], cols: int, rows: int) -> None:
+    """Remove pos from an entity dict supporting both structured 'cells' and legacy keys."""
+    cells_val = item.get("cells")
+    if isinstance(cells_val, dict):
+        ind = cells_val.get("individual_cells")
+        if isinstance(ind, list):
+            cells_val["individual_cells"] = [
+                c for c in ind if not (is_coord(c) and to_coord(c) == pos)
+            ]
+        if pos in resolve_cell_selector(cells_val, cols, rows):
+            _add_crop_pos(cells_val, pos)
+        return
+
+    # Legacy item conversion: materialize remaining cells into structured 'cells'
+    remaining = [
+        [c[0], c[1]]
+        for c in extract_target_cells(item, include_cells_list=True, grid_cols=cols, grid_rows=rows)
+        if c != pos
+    ]
+    if isinstance(item.get("cells"), str):
+        remaining = [
+            [c[0], c[1]]
+            for c in resolve_cell_selector(item["cells"], cols, rows)
+            if c != pos
+        ]
+    for legacy_key in ("cell", "range", "ranges"):
+        item.pop(legacy_key, None)
+    item["cells"] = {"individual_cells": remaining}
+
+
+def _add_pos_to_cells_dict(item: dict, pos: tuple[int, int]) -> None:
+    """Ensure pos is included in an entity's structured 'cells' selector."""
+    coord = [pos[0], pos[1]]
+    cells_val = item.get("cells")
+    if not isinstance(cells_val, dict):
+        existing = extract_target_cells(item) if isinstance(item, dict) else []
+        cells_val = {"individual_cells": [[c[0], c[1]] for c in existing]}
+        for legacy_key in ("cell", "range", "ranges"):
+            item.pop(legacy_key, None)
+        item["cells"] = cells_val
+
+    ind = cells_val.setdefault("individual_cells", [])
+    if not any(is_coord(c) and to_coord(c) == pos for c in ind):
+        ind.append(coord)
+
+    # Remove pos from crop if it was previously cropped out
+    crop = cells_val.get("crop")
+    if isinstance(crop, dict) and isinstance(crop.get("individual_cells"), list):
+        crop["individual_cells"] = [
+            c for c in crop["individual_cells"] if not (is_coord(c) and to_coord(c) == pos)
+        ]
+
+
+def _remove_entry_at_pos(level_data: dict, entry: CellEntityRef, pos: tuple[int, int], cols: int, rows: int) -> None:
+    """Remove pos from the entity referenced by entry without changing list indices yet."""
+    if entry.category == "start":
+        level_data["start"] = [None, None]
+        return
+
+    if not isinstance(entry.item_ref, dict):
+        return
+
+    if entry.category == "conditions" and entry.item_ref.get("check") == "no_revisit":
+        key = "except_cells" if "except_cells" in entry.item_ref else "except"
+        exc_val = entry.item_ref.get(key)
+        if isinstance(exc_val, dict):
+            helper_wrapper = {"cells": exc_val}
+            _remove_pos_from_cells_container(helper_wrapper, pos, cols, rows)
+        elif isinstance(exc_val, list):
+            entry.item_ref[key] = [
+                c for c in exc_val if not (is_coord(c) and to_coord(c) == pos)
+            ]
+        return
+
+    _remove_pos_from_cells_container(entry.item_ref, pos, cols, rows)
+
+
+def _prune_empty_entities(level_data: dict, cols: int, rows: int) -> None:
+    """Remove list entries that became empty after removing all their cells."""
+    for field_name in ("walls", "poison"):
+        items = level_data.get(field_name)
+        if isinstance(items, list):
+            level_data[field_name] = [
+                item
+                for item in items
+                if (isinstance(item, dict) and len(BarrierParser.parse_item(item)) > 0)
+                or (isinstance(item, list) and len(BarrierParser.parse_legacy_item(item)) > 0)
+            ]
+
+    movables = level_data.get("movable")
+    if isinstance(movables, list):
+        level_data["movable"] = [
+            item
+            for item in movables
+            if isinstance(item, dict)
+            and len(extract_target_cells(item, grid_cols=cols, grid_rows=rows)) > 0
+        ]
+
+    conditions = level_data.get("conditions")
+    if isinstance(conditions, list):
+        level_data["conditions"] = _prune_condition_list(conditions, cols, rows)
+
+
+def _prune_condition_list(conds: list, cols: int, rows: int) -> list:
+    kept: list = []
+    for cond in conds:
+        if not isinstance(cond, dict):
+            continue
+        check = cond.get("check", "")
+        if check == "group":
+            cond["items"] = _prune_condition_list(cond.get("items", []) or [], cols, rows)
+            kept.append(cond)
+        elif check in ("no_revisit", "total_steps", "sequence", ""):
+            kept.append(cond)
+        else:
+            if len(_resolve_condition_cells_raw(cond, cols, rows)) > 0:
+                kept.append(cond)
+    return kept
+
+
+def _is_simple_barrier(item: dict) -> bool:
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("cells"), dict)
+        and item.get("fill_mode", item.get("mode", "fill")) == "fill"
+        and set(parse_sides(item.get("sides", "all"))) == set(ALL_SIDES)
+        and BarrierParser.normalize_barrier_type(item.get("blocks", item.get("type", "both"))) == "both"
+    )
+
+
+def _place_symbol_at_pos(
+    level_data: dict,
+    pos: tuple[int, int],
+    sym: str,
+    group_map: dict[str, dict],
+    letter_overrides: dict[int, str],
+) -> None:
+    """Create or update level entities so pos receives sym."""
+    if sym in (".", " ", ""):
+        return
+
+    if sym == "S":
+        level_data["start"] = [pos[0], pos[1]]
+        return
+
+    if sym in ("#", "!"):
+        field_name = "walls" if sym == "#" else "poison"
+        items = level_data.setdefault(field_name, [])
+        target = next((it for it in reversed(items) if isinstance(it, dict) and _is_simple_barrier(it)), None)
+        if target is None:
+            target = {
+                "cells": {"individual_cells": []},
+                "mode": "fill",
+                "sides": ["up", "down", "left", "right"],
+                "blocks": "both",
+            }
+            items.append(target)
+        _add_pos_to_cells_dict(target, pos)
+        return
+
+    if sym == "$":
+        movables = level_data.setdefault("movable", [])
+        box = create_empty_movable()
+        box["cells"] = {"individual_cells": [[pos[0], pos[1]]]}
+        box["connected"] = False
+        movables.append(box)
+        return
+
+    if sym == "X":
+        conds = level_data.setdefault("conditions", [])
+        target = next(
+            (c for c in reversed(conds) if isinstance(c, dict) and c.get("check") == "end_at"),
+            None,
+        )
+        if target is None:
+            target = create_empty_condition("end_at")
+            target["cells"] = {"individual_cells": []}
+            conds.append(target)
+        _add_pos_to_cells_dict(target, pos)
+        return
+
+    if sym == "V":
+        conds = level_data.setdefault("conditions", [])
+        target = next(
+            (
+                c
+                for c in reversed(conds)
+                if isinstance(c, dict)
+                and c.get("check") == "visit"
+                and c.get("count", 1) == 1
+                and c.get("operator", ">=") == ">="
+                and c.get("min") is None
+                and c.get("max") is None
+            ),
+            None,
+        )
+        if target is None:
+            target = create_empty_condition("visit")
+            target["cells"] = {"individual_cells": []}
+            conds.append(target)
+        _add_pos_to_cells_dict(target, pos)
+        return
+
+    if sym == "~":
+        conds = level_data.setdefault("conditions", [])
+        target = next(
+            (
+                c
+                for c in reversed(conds)
+                if isinstance(c, dict)
+                and c.get("check") == "visit"
+                and c.get("count") == 0
+                and c.get("min") is None
+                and c.get("max") is None
+            ),
+            None,
+        )
+        if target is None:
+            target = create_empty_condition("visit")
+            target["cells"] = {"individual_cells": []}
+            target["count"] = 0
+            target["operator"] = "=="
+            conds.append(target)
+        _add_pos_to_cells_dict(target, pos)
+        return
+
+    if sym == "C":
+        conds = level_data.setdefault("conditions", [])
+        cond = create_empty_condition("at_steps")
+        cond["cells"] = {"individual_cells": [[pos[0], pos[1]]]}
+        conds.append(cond)
+        return
+
+    if sym.isalpha():
+        movables = level_data.setdefault("movable", [])
+        group_item = group_map.get(sym)
+        if group_item is None or group_item not in movables:
+            group_item = create_empty_movable()
+            group_item["cells"] = {"individual_cells": []}
+            group_item["connected"] = True
+            movables.append(group_item)
+            group_map[sym] = group_item
+            letter_overrides[len(movables) - 1] = sym
+        _add_pos_to_cells_dict(group_item, pos)
+
+
+def _rebuild_letter_overrides(level_data: dict, old_letter_by_id: dict[int, str], letter_overrides: dict[int, str]) -> None:
+    """Keep transient letter assignments aligned with movable indices after list pruning."""
+    letter_overrides.clear()
+    movables = level_data.get("movable", [])
+    if not isinstance(movables, list):
+        return
+    for idx, item in enumerate(movables):
+        if id(item) in old_letter_by_id:
+            letter_overrides[idx] = old_letter_by_id[id(item)]
+
+
+def clear_cell_entities(
+    level_data: dict,
+    pos: tuple[int, int],
+    letter_overrides: dict[int, str] | None = None,
+) -> None:
+    """Remove all entities occupying cell pos from level_data."""
+    overrides = letter_overrides if letter_overrides is not None else {}
+    snap = inspect_level_data(level_data, letter_overrides=overrides)
+    movables = level_data.get("movable", [])
+    old_letter_by_id = {
+        id(movables[idx]): letter
+        for idx, letter in snap.group_letters.items()
+        if isinstance(movables, list) and 0 <= idx < len(movables)
+    }
+
+    for entry in snap.cell_entries.get(pos, []):
+        _remove_entry_at_pos(level_data, entry, pos, snap.cols, snap.rows)
+
+    _prune_empty_entities(level_data, snap.cols, snap.rows)
+    _rebuild_letter_overrides(level_data, old_letter_by_id, overrides)
+
+
+def set_cell_symbol(
+    level_data: dict,
+    pos: tuple[int, int],
+    new_symbol: str,
+    replace_existing: bool = True,
+    letter_overrides: dict[int, str] | None = None,
+) -> None:
+    """Place or replace an entity symbol at pos from the interactive layout grid."""
+    overrides = letter_overrides if letter_overrides is not None else {}
+    snap = inspect_level_data(level_data, letter_overrides=overrides)
+    movables = level_data.get("movable", [])
+    old_letter_by_id = {
+        id(movables[idx]): letter
+        for idx, letter in snap.group_letters.items()
+        if isinstance(movables, list) and 0 <= idx < len(movables)
+    }
+    group_map: dict[str, dict] = {
+        letter: movables[idx]
+        for idx, letter in snap.group_letters.items()
+        if isinstance(movables, list) and 0 <= idx < len(movables) and isinstance(movables[idx], dict)
+    }
+
+    if replace_existing:
+        for entry in snap.cell_entries.get(pos, []):
+            _remove_entry_at_pos(level_data, entry, pos, snap.cols, snap.rows)
+
+    _place_symbol_at_pos(level_data, pos, new_symbol, group_map, overrides)
+    if new_symbol.isalpha() and new_symbol not in ("S", "X", "V", "C") and new_symbol in group_map:
+        old_letter_by_id[id(group_map[new_symbol])] = new_symbol
+
+    _prune_empty_entities(level_data, snap.cols, snap.rows)
+    _rebuild_letter_overrides(level_data, old_letter_by_id, overrides)
+
+
+def apply_ascii_lines_to_level(
+    level_data: dict,
+    lines: list[str],
+    letter_overrides: dict[int, str] | None = None,
+) -> None:
+    """Differentially sync edited ASCII lines back into level_data without losing fine-tuned fields."""
+    overrides = letter_overrides if letter_overrides is not None else {}
+    cleaned_lines = [line.rstrip("\r") for line in lines]
+    if not cleaned_lines:
+        cleaned_lines = ["."]
+
+    new_rows = max(1, len(cleaned_lines))
+    new_cols = max(1, max((len(line) for line in cleaned_lines), default=1))
+
+    prev_snap = inspect_level_data(level_data, letter_overrides=overrides)
+    movables = level_data.get("movable", [])
+    old_letter_by_id: dict[int, str] = {
+        id(movables[idx]): letter
+        for idx, letter in prev_snap.group_letters.items()
+        if isinstance(movables, list) and 0 <= idx < len(movables)
+    }
+    group_map: dict[str, dict] = {
+        letter: movables[idx]
+        for idx, letter in prev_snap.group_letters.items()
+        if isinstance(movables, list) and 0 <= idx < len(movables) and isinstance(movables[idx], dict)
+    }
+
+    if isinstance(level_data.get("grid"), list):
+        level_data["grid"] = [new_cols, new_rows]
+    else:
+        level_data["grid"] = {"cols": new_cols, "rows": new_rows}
+
+    all_positions = set(prev_snap.cell_entries.keys())
+    for y in range(new_rows):
+        for x in range(new_cols):
+            all_positions.add((x, y))
+
+    additions: list[tuple[tuple[int, int], str]] = []
+
+    for pos in sorted(all_positions, key=lambda p: (p[1], p[0])):
+        px, py = pos
+        old_sym = prev_snap.cell_symbol.get(pos, ".")
+        if px < new_cols and py < new_rows:
+            row_str = cleaned_lines[py]
+            raw_ch = row_str[px] if px < len(row_str) else "."
+            new_sym = "." if raw_ch == " " else raw_ch
+        else:
+            new_sym = "."
+
+        if new_sym == old_sym:
+            continue
+
+        # Preserve overlapping cells while '?' stays unchanged; clear if edited away
+        if new_sym == "?" and old_sym == "?":
+            continue
+
+        for entry in prev_snap.cell_entries.get(pos, []):
+            _remove_entry_at_pos(level_data, entry, pos, prev_snap.cols, prev_snap.rows)
+
+        if new_sym not in (".", "?"):
+            additions.append((pos, new_sym))
+
+    for pos, sym in additions:
+        _place_symbol_at_pos(level_data, pos, sym, group_map, overrides)
+        if sym.isalpha() and sym not in ("S", "X", "V", "C") and sym in group_map:
+            old_letter_by_id[id(group_map[sym])] = sym
+
+    _prune_empty_entities(level_data, new_cols, new_rows)
+    _rebuild_letter_overrides(level_data, old_letter_by_id, overrides)

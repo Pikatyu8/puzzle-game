@@ -1,4 +1,4 @@
-"""Tkinter visual JSON-tree level editor with auto-save and live Fast Preview."""
+"""Tkinter visual JSON-tree level editor with popups, Layout View, auto-save, and Fast Preview."""
 
 import copy
 import ctypes
@@ -8,6 +8,7 @@ import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 import pygame
 
@@ -15,6 +16,15 @@ from .conditions import get_condition_cells, get_condition_requirements
 from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, EDIT_LEVEL_FILENAME, SIDE_PANEL_WIDTH
 from .editor import collect_validation_messages
 from .geometry import ALL_SIDES, in_bounds, is_coord, parse_sides, to_coord
+from .layout_sync import (
+    GROUP_LETTERS,
+    CellEntityRef,
+    LayoutSnapshot,
+    apply_ascii_lines_to_level,
+    clear_cell_entities,
+    inspect_level_data,
+    set_cell_symbol,
+)
 from .level_loader import calculate_target_pos, process_level_data
 from .level_schema import (
     CONDITION_CHECKS,
@@ -30,7 +40,12 @@ from .level_schema import (
     set_value_at_path,
 )
 from .movable import parse_movable_data
-from .paths import build_launch_command, ensure_external_level_dir, get_external_root, get_level_file_path
+from .paths import (
+    build_launch_command,
+    ensure_external_level_dir,
+    get_external_root,
+    get_level_file_path,
+)
 from .renderer import (
     compute_preview_layout,
     ensure_font_init,
@@ -54,7 +69,6 @@ def _get_screen_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
                 ]
 
             rect = RECT()
-            # SPI_GETWORKAREA = 48
             if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
                 return (rect.left, rect.top, rect.right, rect.bottom)
         except Exception:
@@ -62,8 +76,197 @@ def _get_screen_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
     return (0, 0, screen_w, screen_h)
 
 
+class TreePopupWindow:
+    """Detached subtree inspector popup synchronized with the main VisualLevelEditor."""
+
+    def __init__(self, editor: "VisualLevelEditor", root_path: tuple):
+        self.editor = editor
+        self.root_path = root_path
+        self.iid_to_path: dict[str, tuple] = {}
+        self.path_to_iid: dict[tuple, str] = {}
+        self._suppress_select = False
+
+        self.win = tk.Toplevel(editor.root)
+        self.win.title(f"Subtree: {editor.format_path_breadcrumb(root_path)}")
+        self.win.geometry("460x520")
+        self.win.configure(bg=editor.BG_DARK)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        hdr = tk.Label(
+            self.win,
+            text=f"DETACHED TREE: {editor.format_path_breadcrumb(root_path)}",
+            bg=editor.BG_PANEL,
+            fg=editor.FG_KEY,
+            anchor=tk.W,
+            padx=8,
+            pady=5,
+            font=("Segoe UI", 9, "bold"),
+        )
+        hdr.pack(fill=tk.X)
+
+        container = tk.Frame(self.win, bg=editor.BG_DARK)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        self.tree = ttk.Treeview(container, show="tree", selectmode="browse")
+        y_scroll = ttk.Scrollbar(container, orient=tk.VERTICAL, command=self.tree.yview)
+        x_scroll = ttk.Scrollbar(container, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        container.grid_rowconfigure(0, weight=1)
+        container.grid_columnconfigure(0, weight=1)
+
+        self.editor.configure_tree_tags(self.tree)
+
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Button-3>", self._on_right_click)
+        self.tree.bind("<Button-2>", self._on_right_click)
+        self.tree.bind("<Delete>", self._on_delete_key)
+
+        self.refresh(expand_paths={self.root_path})
+
+    def is_alive(self) -> bool:
+        return bool(self.win.winfo_exists())
+
+    def contains_path(self, target_path: tuple) -> bool:
+        return (
+            len(target_path) >= len(self.root_path)
+            and target_path[: len(self.root_path)] == self.root_path
+        )
+
+    def _collect_expanded(self) -> set[tuple]:
+        expanded: set[tuple] = set()
+        for iid, path in self.iid_to_path.items():
+            if self.tree.exists(iid) and self.tree.item(iid, "open"):
+                expanded.add(path)
+        return expanded
+
+    def refresh(self, expand_paths: set[tuple] | None = None) -> bool:
+        """Rebuild popup tree from editor.data[root_path]; closes if root_path no longer exists."""
+        if not self.is_alive():
+            return False
+
+        # Verify root_path still resolves cleanly
+        parent_val = (
+            self.editor.data
+            if len(self.root_path) == 0
+            else get_value_at_path(self.editor.data, self.root_path[:-1])
+        )
+        if len(self.root_path) > 0:
+            key = self.root_path[-1]
+            exists = (
+                isinstance(parent_val, dict) and key in parent_val
+            ) or (
+                isinstance(parent_val, list) and isinstance(key, int) and 0 <= key < len(parent_val)
+            )
+            if not exists:
+                self.close()
+                return False
+
+        val = get_value_at_path(self.editor.data, self.root_path)
+        if expand_paths is None:
+            expand_paths = self._collect_expanded()
+        expand_paths = set(expand_paths)
+        expand_paths.add(self.root_path)
+
+        self._suppress_select = True
+        try:
+            self.tree.delete(*self.tree.get_children())
+            self.iid_to_path.clear()
+            self.path_to_iid.clear()
+            self.editor.populate_tree_subtree(
+                self.tree,
+                "",
+                self.root_path,
+                val,
+                expand_paths,
+                self.iid_to_path,
+                self.path_to_iid,
+            )
+        finally:
+            self._suppress_select = False
+        return True
+
+    def refresh_node_label(self, path: tuple) -> None:
+        if not self.is_alive() or not self.contains_path(path):
+            return
+        self.editor.refresh_tree_labels_for_path(self.tree, path, self.path_to_iid)
+
+    def select_and_reveal(self, target_path: tuple) -> bool:
+        if not self.is_alive() or not self.contains_path(target_path):
+            return False
+
+        # Expand all ancestors from root_path down to target_path
+        curr = self.root_path
+        for part in target_path[len(self.root_path) :]:
+            iid_curr = self.path_to_iid.get(curr)
+            if iid_curr and self.tree.exists(iid_curr):
+                self.tree.item(iid_curr, open=True)
+            curr = curr + (part,)
+
+        iid = self.path_to_iid.get(target_path)
+        if not iid or not self.tree.exists(iid):
+            return False
+
+        self._suppress_select = True
+        try:
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+        finally:
+            self._suppress_select = False
+
+        self.win.lift()
+        return True
+
+    def _on_select(self, _event) -> None:
+        if self._suppress_select:
+            return
+        sel = self.tree.selection()
+        if not sel:
+            return
+        path = self.iid_to_path.get(sel[0])
+        if path is not None:
+            self.editor.on_popup_node_selected(path)
+
+    def _on_right_click(self, event) -> None:
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        path = self.iid_to_path.get(iid)
+        if path is None:
+            return
+        self.editor.on_popup_node_selected(path)
+        menu = self.editor.build_context_menu(path, in_popup=self)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _on_delete_key(self, _event) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        path = self.iid_to_path.get(sel[0])
+        if path is not None and path != self.root_path:
+            self.editor.delete_node(path)
+
+    def close(self) -> None:
+        if self in self.editor.popups:
+            self.editor.popups.remove(self)
+        try:
+            if self.win.winfo_exists():
+                self.win.destroy()
+        except Exception:
+            pass
+
+
 class VisualLevelEditor:
-    """Interactive browser-console-style tree inspector & editor for puzzle levels."""
+    """Interactive tree/layout inspector and editor with popups, auto-save, and Fast Preview."""
 
     BG_DARK = "#1e1e1e"
     BG_PANEL = "#252526"
@@ -77,10 +280,23 @@ class VisualLevelEditor:
     FG_BOOL = "#569cd6"
     ACCENT = "#0e639c"
 
+    SYMBOL_COLORS = {
+        ".": "#666666",
+        "S": "#ffffff",
+        "#": "#80ffb0",
+        "!": "#ff5555",
+        "$": "#ffffff",
+        "V": "#ffff66",
+        "~": "#ff7a7a",
+        "X": "#66ff88",
+        "C": "#66b3ff",
+        "?": "#ffd966",
+    }
+
     def __init__(self, initial_file: str | None = None):
         self.root = tk.Tk()
         self.root.title("Puzzle Level Visual Editor")
-        self.root.geometry("1120x720")
+        self.root.geometry("1180x760")
         self.root.configure(bg=self.BG_DARK)
 
         self.current_file: Path | None = None
@@ -88,6 +304,25 @@ class VisualLevelEditor:
         self.iid_to_path: dict[str, tuple] = {}
         self.path_to_iid: dict[tuple, str] = {}
         self.selected_path: tuple = (0,)
+
+        # Detached tree popups
+        self.popups: list[TreePopupWindow] = []
+
+        # Left-panel view mode ("tree" or "layout")
+        self.left_mode: str = "tree"
+        self.selected_cell: tuple[int, int] | None = None
+        self.layout_snapshot: LayoutSnapshot | None = None
+        self.letter_overrides_by_level: dict[int, dict[int, str]] = {}
+        self._suppress_ascii_sync: bool = False
+        self._ascii_after_id: str | None = None
+
+        # Layout widgets
+        self.left_host: tk.Frame | None = None
+        self.tree_panel: tk.Frame | None = None
+        self.layout_panel: tk.Frame | None = None
+        self.layout_canvas: tk.Canvas | None = None
+        self.layout_text: tk.Text | None = None
+        self.layout_grid_meta: dict[str, Any] = {}
 
         # Live Fast Preview state
         self.preview_win: tk.Toplevel | None = None
@@ -127,6 +362,13 @@ class VisualLevelEditor:
         )
         style.configure("TPanedwindow", background="#333333")
 
+    def configure_tree_tags(self, tree_widget: ttk.Treeview) -> None:
+        tree_widget.tag_configure("empty", foreground=self.FG_MUTED)
+        tree_widget.tag_configure("str", foreground=self.FG_STR)
+        tree_widget.tag_configure("num", foreground=self.FG_NUM)
+        tree_widget.tag_configure("bool", foreground=self.FG_BOOL)
+        tree_widget.tag_configure("container", foreground=self.FG_KEY)
+
     def _build_ui(self) -> None:
         toolbar = tk.Frame(self.root, bg="#2d2d30", pady=6, padx=8)
         toolbar.pack(fill=tk.X, side=tk.TOP)
@@ -141,7 +383,7 @@ class VisualLevelEditor:
             ("Test in Game", self.on_launch_game),
         ]
         for label, cmd in buttons:
-            btn = tk.Button(
+            tk.Button(
                 toolbar,
                 text=label,
                 command=cmd,
@@ -153,8 +395,22 @@ class VisualLevelEditor:
                 padx=10,
                 pady=4,
                 font=("Segoe UI", 9),
-            )
-            btn.pack(side=tk.LEFT, padx=3)
+            ).pack(side=tk.LEFT, padx=3)
+
+        self.layout_view_btn = tk.Button(
+            toolbar,
+            text="Layout View",
+            command=self.toggle_layout_view,
+            bg="#3e3e42",
+            fg=self.FG_TEXT,
+            activebackground=self.ACCENT,
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.layout_view_btn.pack(side=tk.LEFT, padx=(8, 3))
 
         self.fast_preview_btn = tk.Button(
             toolbar,
@@ -169,68 +425,35 @@ class VisualLevelEditor:
             pady=4,
             font=("Segoe UI", 9, "bold"),
         )
-        self.fast_preview_btn.pack(side=tk.LEFT, padx=(8, 3))
+        self.fast_preview_btn.pack(side=tk.LEFT, padx=3)
 
         self.status_var = tk.StringVar(value="Ready (Auto-save enabled)")
-        status_lbl = tk.Label(
+        tk.Label(
             toolbar,
             textvariable=self.status_var,
             bg="#2d2d30",
             fg=self.FG_MUTED,
             font=("Segoe UI", 9),
             anchor=tk.E,
-        )
-        status_lbl.pack(side=tk.RIGHT, padx=8)
+        ).pack(side=tk.RIGHT, padx=8)
 
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         paned.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
 
-        # Left panel: Hierarchical Tree Inspector
-        left_frame = tk.Frame(paned, bg=self.BG_DARK)
-        paned.add(left_frame, weight=55)
+        # Left host swaps cleanly between Tree View and Layout View
+        self.left_host = tk.Frame(paned, bg=self.BG_DARK)
+        paned.add(self.left_host, weight=58)
 
-        left_hdr = tk.Label(
-            left_frame,
-            text="LEVEL OBJECT TREE  (Right-click any field for options)",
-            bg=self.BG_PANEL,
-            fg=self.FG_KEY,
-            anchor=tk.W,
-            padx=8,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-        )
-        left_hdr.pack(fill=tk.X)
+        self._build_tree_panel()
+        self._build_layout_panel()
+        if self.tree_panel is not None:
+            self.tree_panel.pack(fill=tk.BOTH, expand=True)
 
-        tree_container = tk.Frame(left_frame, bg=self.BG_DARK)
-        tree_container.pack(fill=tk.BOTH, expand=True)
-
-        self.tree = ttk.Treeview(tree_container, show="tree", selectmode="browse")
-        y_scroll = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=self.tree.yview)
-        x_scroll = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
-
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        y_scroll.grid(row=0, column=1, sticky="ns")
-        x_scroll.grid(row=1, column=0, sticky="ew")
-        tree_container.grid_rowconfigure(0, weight=1)
-        tree_container.grid_columnconfigure(0, weight=1)
-
-        self.tree.tag_configure("empty", foreground=self.FG_MUTED)
-        self.tree.tag_configure("str", foreground=self.FG_STR)
-        self.tree.tag_configure("num", foreground=self.FG_NUM)
-        self.tree.tag_configure("bool", foreground=self.FG_BOOL)
-        self.tree.tag_configure("container", foreground=self.FG_KEY)
-
-        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
-        self.tree.bind("<Button-3>", self._on_tree_right_click)
-        self.tree.bind("<Button-2>", self._on_tree_right_click)
-        self.tree.bind("<Delete>", self._on_tree_delete_key)
-
-        # Right panel: Inline Auto-Saving Editor + Schema Documentation
+        # Right panel: Inspector (Cell Inspector or Value Editor) + Field Documentation
         right_frame = tk.Frame(paned, bg=self.BG_PANEL)
-        paned.add(right_frame, weight=45)
+        paned.add(right_frame, weight=42)
 
-        right_hdr = tk.Label(
+        tk.Label(
             right_frame,
             text="INSPECTOR & DOCUMENTATION",
             bg=self.BG_PANEL,
@@ -239,8 +462,7 @@ class VisualLevelEditor:
             padx=10,
             pady=5,
             font=("Segoe UI", 9, "bold"),
-        )
-        right_hdr.pack(fill=tk.X)
+        ).pack(fill=tk.X)
 
         self.path_label = tk.Label(
             right_frame,
@@ -253,6 +475,17 @@ class VisualLevelEditor:
             font=("Consolas", 9),
         )
         self.path_label.pack(fill=tk.X, padx=8, pady=(4, 6))
+
+        # Cell Inspector box (shown when a cell is selected in Layout View)
+        self.cell_box = tk.LabelFrame(
+            right_frame,
+            text="Selected Cell Fields",
+            bg=self.BG_PANEL,
+            fg=self.FG_TEXT,
+            padx=8,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+        )
 
         self.editor_box = tk.LabelFrame(
             right_frame,
@@ -292,8 +525,209 @@ class VisualLevelEditor:
         self.doc_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         doc_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
+    def _build_tree_panel(self) -> None:
+        assert self.left_host is not None
+        frame = tk.Frame(self.left_host, bg=self.BG_DARK)
+        self.tree_panel = frame
+
+        tk.Label(
+            frame,
+            text="LEVEL OBJECT TREE  (Right-click for options or Open in Popup)",
+            bg=self.BG_PANEL,
+            fg=self.FG_KEY,
+            anchor=tk.W,
+            padx=8,
+            pady=5,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(fill=tk.X)
+
+        tree_container = tk.Frame(frame, bg=self.BG_DARK)
+        tree_container.pack(fill=tk.BOTH, expand=True)
+
+        self.tree = ttk.Treeview(tree_container, show="tree", selectmode="browse")
+        y_scroll = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=self.tree.yview)
+        x_scroll = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        tree_container.grid_rowconfigure(0, weight=1)
+        tree_container.grid_columnconfigure(0, weight=1)
+
+        self.configure_tree_tags(self.tree)
+
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
+        self.tree.bind("<Button-2>", self._on_tree_right_click)
+        self.tree.bind("<Delete>", self._on_tree_delete_key)
+
+    def _build_layout_panel(self) -> None:
+        assert self.left_host is not None
+        frame = tk.Frame(self.left_host, bg=self.BG_DARK)
+        self.layout_panel = frame
+
+        tk.Label(
+            frame,
+            text="LAYOUT INSPECTOR  (Left-click cell = inspect, Right-click = focus / place)",
+            bg=self.BG_PANEL,
+            fg=self.FG_KEY,
+            anchor=tk.W,
+            padx=8,
+            pady=5,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(fill=tk.X)
+
+        split = ttk.PanedWindow(frame, orient=tk.VERTICAL)
+        split.pack(fill=tk.BOTH, expand=True)
+
+        # Top: Square button grid canvas
+        grid_holder = tk.Frame(split, bg="#000000")
+        split.add(grid_holder, weight=68)
+
+        canvas = tk.Canvas(grid_holder, bg="#000000", highlightthickness=0, bd=0)
+        gy_scroll = ttk.Scrollbar(grid_holder, orient=tk.VERTICAL, command=canvas.yview)
+        gx_scroll = ttk.Scrollbar(grid_holder, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(yscrollcommand=gy_scroll.set, xscrollcommand=gx_scroll.set)
+
+        canvas.grid(row=0, column=0, sticky="nsew")
+        gy_scroll.grid(row=0, column=1, sticky="ns")
+        gx_scroll.grid(row=1, column=0, sticky="ew")
+        grid_holder.grid_rowconfigure(0, weight=1)
+        grid_holder.grid_columnconfigure(0, weight=1)
+
+        canvas.bind("<Configure>", lambda _e: self._draw_layout_grid())
+        canvas.bind("<Button-1>", self._on_layout_canvas_left_click)
+        canvas.bind("<Button-3>", self._on_layout_canvas_right_click)
+        canvas.bind("<Button-2>", self._on_layout_canvas_right_click)
+        self.layout_canvas = canvas
+
+        # Bottom: Synchronized ASCII rows editor
+        ascii_holder = tk.Frame(split, bg=self.BG_PANEL)
+        split.add(ascii_holder, weight=32)
+
+        tk.Label(
+            ascii_holder,
+            text="ASCII Rows (synced live):  . empty | S start | # wall | ! poison | $ box | A-Z group | V visit | ~ avoid | X end | C other | ? multi",
+            bg="#2d2d30",
+            fg=self.FG_MUTED,
+            anchor=tk.W,
+            padx=6,
+            pady=3,
+            font=("Segoe UI", 8),
+        ).pack(fill=tk.X)
+
+        text_wrap = tk.Frame(ascii_holder, bg=self.BG_DARK)
+        text_wrap.pack(fill=tk.BOTH, expand=True)
+
+        txt = tk.Text(
+            text_wrap,
+            wrap=tk.NONE,
+            bg=self.BG_DARK,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Consolas", 11),
+            padx=8,
+            pady=6,
+            undo=True,
+        )
+        ty_scroll = ttk.Scrollbar(text_wrap, orient=tk.VERTICAL, command=txt.yview)
+        tx_scroll = ttk.Scrollbar(text_wrap, orient=tk.HORIZONTAL, command=txt.xview)
+        txt.configure(yscrollcommand=ty_scroll.set, xscrollcommand=tx_scroll.set)
+
+        txt.grid(row=0, column=0, sticky="nsew")
+        ty_scroll.grid(row=0, column=1, sticky="ns")
+        tx_scroll.grid(row=1, column=0, sticky="ew")
+        text_wrap.grid_rowconfigure(0, weight=1)
+        text_wrap.grid_columnconfigure(0, weight=1)
+
+        txt.bind("<KeyRelease>", self._on_ascii_text_edited)
+        self.layout_text = txt
+
     # -------------------------------------------------------------------------
-    # Tree rendering & state preservation
+    # Left panel switching (Tree View vs Layout View) & Focus routing
+    # -------------------------------------------------------------------------
+
+    def toggle_layout_view(self) -> None:
+        new_mode = "layout" if self.left_mode == "tree" else "tree"
+        self._set_left_mode(new_mode)
+
+    def _set_left_mode(self, mode: str) -> None:
+        if mode == self.left_mode:
+            return
+        self.left_mode = mode
+        if self.tree_panel is not None:
+            self.tree_panel.pack_forget()
+        if self.layout_panel is not None:
+            self.layout_panel.pack_forget()
+
+        if mode == "layout":
+            if self.layout_panel is not None:
+                self.layout_panel.pack(fill=tk.BOTH, expand=True)
+            self.layout_view_btn.configure(bg=self.ACCENT, fg="#ffffff")
+            self.refresh_layout_view(update_ascii=True)
+            if self.selected_cell is None:
+                self.selected_cell = (0, 0)
+            self._update_cell_inspector(self.selected_cell)
+        else:
+            if self.tree_panel is not None:
+                self.tree_panel.pack(fill=tk.BOTH, expand=True)
+            self.layout_view_btn.configure(bg="#3e3e42", fg=self.FG_TEXT)
+            self.cell_box.pack_forget()
+            self._update_right_panel(self.selected_path)
+
+    def focus_target_path(self, target_path: tuple, force_main_tree: bool = False) -> None:
+        """
+        Switch focus to target_path.
+        If target_path is present in an open detached popup (and not force_main_tree),
+        focus inside the popup; otherwise focus inside the main Object Tree.
+        """
+        if not force_main_tree:
+            for popup in self.popups:
+                if popup.is_alive() and popup.contains_path(target_path):
+                    if popup.select_and_reveal(target_path):
+                        self.on_popup_node_selected(target_path)
+                        return
+
+        if self.left_mode != "tree":
+            self._set_left_mode("tree")
+
+        # Expand all ancestor paths in main tree
+        curr: tuple = ()
+        for part in target_path:
+            curr = curr + (part,)
+            iid = self.path_to_iid.get(curr)
+            if iid and self.tree.exists(iid):
+                self.tree.item(iid, open=True)
+
+        self.select_path(target_path)
+
+        # Also sync any open popups that contain target_path
+        for popup in self.popups:
+            if popup.is_alive() and popup.contains_path(target_path):
+                popup.select_and_reveal(target_path)
+
+    def open_popup_for_path(self, path: tuple) -> None:
+        """Create a detached popup tree rooted at path."""
+        for existing in self.popups:
+            if existing.is_alive() and existing.root_path == path:
+                existing.win.lift()
+                return
+        popup = TreePopupWindow(self, path)
+        self.popups.append(popup)
+
+    def on_popup_node_selected(self, path: tuple) -> None:
+        prev_lvl = self._get_active_level_index()
+        self.selected_path = path
+        self._update_right_panel(path)
+        if self._get_active_level_index() != prev_lvl:
+            self._schedule_preview_update()
+            if self.left_mode == "layout":
+                self.refresh_layout_view(update_ascii=True)
+
+    # -------------------------------------------------------------------------
+    # Tree rendering & shared popup sync
     # -------------------------------------------------------------------------
 
     def _collect_expanded_paths(self) -> set[tuple]:
@@ -315,7 +749,7 @@ class VisualLevelEditor:
             return f"[{last}]"
         return str(last)
 
-    def _format_label_and_tag(self, key_label: str, val) -> tuple[str, str]:
+    def _format_label_and_tag(self, key_label: str, val: Any) -> tuple[str, str]:
         if isinstance(val, dict):
             summary = f"({val['check']})" if "check" in val and val["check"] else f"{{{len(val)}}}"
             return f"{key_label}: {summary}", "container"
@@ -330,10 +764,42 @@ class VisualLevelEditor:
             return f"{key_label}: {val}", "num"
         return f"{key_label}: {val}", "str"
 
-    def _refresh_node_label_in_place(self, path: tuple) -> None:
-        """Update tree item labels for path (and any related parent/children) without rebuilding."""
-        paths_to_update = [path]
+    def populate_tree_subtree(
+        self,
+        tree_widget: ttk.Treeview,
+        parent_iid: str,
+        path: tuple,
+        val: Any,
+        expand_paths: set[tuple],
+        iid_map: dict[str, tuple],
+        path_map: dict[tuple, str],
+    ) -> None:
+        """Recursively populate any Treeview (main or popup) starting at path."""
+        key_label = self._format_node_key_label(path)
+        text, tag = self._format_label_and_tag(key_label, val)
+        is_open = path in expand_paths
+        iid = tree_widget.insert(parent_iid, tk.END, text=text, open=is_open, tags=(tag,))
+        iid_map[iid] = path
+        path_map[path] = iid
 
+        if isinstance(val, dict):
+            for k, v in val.items():
+                self.populate_tree_subtree(
+                    tree_widget, iid, path + (k,), v, expand_paths, iid_map, path_map
+                )
+        elif isinstance(val, list):
+            for idx, item in enumerate(val):
+                self.populate_tree_subtree(
+                    tree_widget, iid, path + (idx,), item, expand_paths, iid_map, path_map
+                )
+
+    def refresh_tree_labels_for_path(
+        self,
+        tree_widget: ttk.Treeview,
+        path: tuple,
+        path_map: dict[tuple, str],
+    ) -> None:
+        paths_to_update = [path]
         if len(path) == 2 and path[1] == "name":
             paths_to_update.append((path[0],))
         elif len(path) >= 2 and path[-1] == "check":
@@ -345,12 +811,19 @@ class VisualLevelEditor:
                 paths_to_update.append(path + (idx,))
 
         for target_path in paths_to_update:
-            iid = self.path_to_iid.get(target_path)
-            if iid and self.tree.exists(iid):
+            iid = path_map.get(target_path)
+            if iid and tree_widget.exists(iid):
                 node_val = get_value_at_path(self.data, target_path)
                 key_label = self._format_node_key_label(target_path)
                 text, tag = self._format_label_and_tag(key_label, node_val)
-                self.tree.item(iid, text=text, tags=(tag,))
+                tree_widget.item(iid, text=text, tags=(tag,))
+
+    def _refresh_node_label_in_place(self, path: tuple) -> None:
+        self.refresh_tree_labels_for_path(self.tree, path, self.path_to_iid)
+        for popup in list(self.popups):
+            popup.refresh_node_label(path)
+        if self.left_mode == "layout":
+            self.refresh_layout_view(update_ascii=True)
 
     def refresh_tree(self, expand_paths: set[tuple] | None = None) -> None:
         if expand_paths is None:
@@ -360,23 +833,22 @@ class VisualLevelEditor:
         self.iid_to_path.clear()
         self.path_to_iid.clear()
 
-        def insert_node(parent_iid: str, path: tuple, key_label: str, val) -> None:
-            text, tag = self._format_label_and_tag(key_label, val)
-            is_open = path in expand_paths
-            iid = self.tree.insert(parent_iid, tk.END, text=text, open=is_open, tags=(tag,))
-            self.iid_to_path[iid] = path
-            self.path_to_iid[path] = iid
-
-            if isinstance(val, dict):
-                for k, v in val.items():
-                    insert_node(iid, path + (k,), str(k), v)
-            elif isinstance(val, list):
-                for idx, item in enumerate(val):
-                    label = self._format_node_key_label(path + (idx,))
-                    insert_node(iid, path + (idx,), label, item)
-
         for idx, lvl in enumerate(self.data):
-            insert_node("", (idx,), self._format_node_key_label((idx,)), lvl)
+            self.populate_tree_subtree(
+                self.tree,
+                "",
+                (idx,),
+                lvl,
+                expand_paths,
+                self.iid_to_path,
+                self.path_to_iid,
+            )
+
+        for popup in list(self.popups):
+            popup.refresh()
+
+        if self.left_mode == "layout":
+            self.refresh_layout_view(update_ascii=True)
 
     def select_path(self, path: tuple) -> None:
         prev_lvl = self._get_active_level_index()
@@ -389,6 +861,417 @@ class VisualLevelEditor:
         self._update_right_panel(path)
         if self._get_active_level_index() != prev_lvl:
             self._schedule_preview_update()
+            if self.left_mode == "layout":
+                self.refresh_layout_view(update_ascii=True)
+
+    # -------------------------------------------------------------------------
+    # Layout Inspector rendering & interaction
+    # -------------------------------------------------------------------------
+
+    def _get_level_letter_overrides(self, lvl_idx: int) -> dict[int, str]:
+        return self.letter_overrides_by_level.setdefault(lvl_idx, {})
+
+    def refresh_layout_view(self, update_ascii: bool = True) -> None:
+        if not self.data:
+            return
+        idx = self._get_active_level_index()
+        raw_level = self.data[idx]
+        if not isinstance(raw_level, dict):
+            return
+
+        overrides = self._get_level_letter_overrides(idx)
+        snap = inspect_level_data(raw_level, level_idx=idx, letter_overrides=overrides)
+        self.layout_snapshot = snap
+
+        if update_ascii and self.layout_text is not None:
+            self._suppress_ascii_sync = True
+            try:
+                content = "\n".join(snap.lines)
+                current_text = self.layout_text.get("1.0", "end-1c")
+                if current_text != content:
+                    self.layout_text.delete("1.0", tk.END)
+                    self.layout_text.insert("1.0", content)
+            finally:
+                self._suppress_ascii_sync = False
+
+        self._draw_layout_grid()
+        if self.left_mode == "layout" and self.selected_cell is not None:
+            self._update_cell_inspector(self.selected_cell, preserve_editor=True)
+
+    def _draw_layout_grid(self) -> None:
+        canvas = self.layout_canvas
+        snap = self.layout_snapshot
+        if canvas is None or snap is None:
+            return
+
+        canvas.delete("all")
+        cols, rows = snap.cols, snap.rows
+        cw = max(240, canvas.winfo_width())
+        ch = max(200, canvas.winfo_height())
+
+        pad = 16
+        gap = 8
+        avail_w = max(60, cw - 2 * pad)
+        avail_h = max(60, ch - 2 * pad)
+
+        raw_tile = min((avail_w - (cols - 1) * gap) // cols, (avail_h - (rows - 1) * gap) // rows)
+        tile = max(26, min(56, raw_tile))
+        gap = max(5, tile // 6)
+        step = tile + gap
+
+        total_grid_w = cols * tile + (cols - 1) * gap
+        total_grid_h = rows * tile + (rows - 1) * gap
+        origin_x = max(pad, (cw - total_grid_w) // 2)
+        origin_y = max(pad, (ch - total_grid_h) // 2)
+
+        self.layout_grid_meta = {
+            "origin_x": origin_x,
+            "origin_y": origin_y,
+            "tile": tile,
+            "step": step,
+            "cols": cols,
+            "rows": rows,
+        }
+
+        scroll_w = max(cw, origin_x * 2 + total_grid_w)
+        scroll_h = max(ch, origin_y * 2 + total_grid_h)
+        canvas.configure(scrollregion=(0, 0, scroll_w, scroll_h))
+
+        # 1. Draw orange connection bars between orthogonally adjacent cells of the same connected group
+        line_w = max(5, tile // 5)
+        for positions in snap.group_cells.values():
+            for gx, gy in positions:
+                cx1 = origin_x + gx * step + tile // 2
+                cy1 = origin_y + gy * step + tile // 2
+                if (gx + 1, gy) in positions:
+                    cx2 = origin_x + (gx + 1) * step + tile // 2
+                    canvas.create_line(cx1, cy1, cx2, cy1, fill="#ff8c00", width=line_w)
+                if (gx, gy + 1) in positions:
+                    cy2 = origin_y + (gy + 1) * step + tile // 2
+                    canvas.create_line(cx1, cy1, cx1, cy2, fill="#ff8c00", width=line_w)
+
+        # 2. Draw uniform square tiles and centered symbols
+        font_size = max(10, int(tile * 0.48))
+        tile_font = ("Consolas", font_size, "bold")
+        for gy in range(rows):
+            for gx in range(cols):
+                x0 = origin_x + gx * step
+                y0 = origin_y + gy * step
+                x1 = x0 + tile
+                y1 = y0 + tile
+
+                sym = snap.cell_symbol.get((gx, gy), ".")
+                is_selected = self.selected_cell == (gx, gy)
+                fill_color = "#4a4a4a" if is_selected else "#3c3c3c"
+                outline_color = "#ff8c00" if is_selected else "#505050"
+                outline_w = 2 if is_selected else 1
+
+                canvas.create_rectangle(
+                    x0, y0, x1, y1,
+                    fill=fill_color,
+                    outline=outline_color,
+                    width=outline_w,
+                )
+
+                if sym != ".":
+                    txt_color = self.SYMBOL_COLORS.get(sym, "#ffffff")
+                    canvas.create_text(
+                        (x0 + x1) // 2,
+                        (y0 + y1) // 2,
+                        text=sym,
+                        fill=txt_color,
+                        font=tile_font,
+                    )
+
+    def _hit_test_layout_cell(self, event_x: int, event_y: int) -> tuple[int, int] | None:
+        canvas = self.layout_canvas
+        meta = self.layout_grid_meta
+        if canvas is None or not meta:
+            return None
+
+        cx = canvas.canvasx(event_x)
+        cy = canvas.canvasy(event_y)
+        ox = meta["origin_x"]
+        oy = meta["origin_y"]
+        tile = meta["tile"]
+        step = meta["step"]
+        cols = meta["cols"]
+        rows = meta["rows"]
+
+        rx = cx - ox
+        ry = cy - oy
+        if rx < 0 or ry < 0:
+            return None
+
+        gx = int(rx // step)
+        gy = int(ry // step)
+        if not (0 <= gx < cols and 0 <= gy < rows):
+            return None
+
+        if (rx % step) <= tile and (ry % step) <= tile:
+            return (gx, gy)
+        return None
+
+    def _on_layout_canvas_left_click(self, event) -> None:
+        pos = self._hit_test_layout_cell(event.x, event.y)
+        if pos is None:
+            return
+        self.selected_cell = pos
+        self._draw_layout_grid()
+        self._update_cell_inspector(pos, preserve_editor=False)
+
+    def _on_layout_canvas_right_click(self, event) -> None:
+        pos = self._hit_test_layout_cell(event.x, event.y)
+        if pos is None:
+            return
+        self.selected_cell = pos
+        self._draw_layout_grid()
+        self._update_cell_inspector(pos, preserve_editor=True)
+
+        menu = self._build_cell_context_menu(pos)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _build_cell_context_menu(self, pos: tuple[int, int]) -> tk.Menu:
+        menu = tk.Menu(self.root, tearoff=0)
+        idx = self._get_active_level_index()
+        snap = self.layout_snapshot
+        entries = snap.cell_entries.get(pos, []) if snap else []
+
+        if entries:
+            for entry in entries:
+                has_popup = any(p.is_alive() and p.contains_path(entry.tree_path) for p in self.popups)
+                target_label = "Focus in Popup" if has_popup else "Focus in Object Tree"
+                menu.add_command(
+                    label=f"{target_label}: {entry.label}",
+                    command=lambda p=entry.tree_path: self.focus_target_path(p),
+                )
+                if entry.focus_properties:
+                    prop_menu = tk.Menu(menu, tearoff=0)
+                    for prop in entry.focus_properties:
+                        prop_path = entry.tree_path + (prop,)
+                        prop_menu.add_command(
+                            label=f"Focus '{prop}'",
+                            command=lambda pp=prop_path: self.focus_target_path(pp),
+                        )
+                    menu.add_cascade(label=f"Focus property of {entry.label}", menu=prop_menu)
+                if has_popup:
+                    menu.add_command(
+                        label=f"Show in Main Tree: {entry.label}",
+                        command=lambda p=entry.tree_path: self.focus_target_path(p, force_main_tree=True),
+                    )
+            menu.add_separator()
+
+        # Quick place / add actions
+        place_menu = tk.Menu(menu, tearoff=0)
+        place_items = [
+            ("Start (S)", "S"),
+            ("Wall (#)", "#"),
+            ("Poison (!)", "!"),
+            ("Box ($)", "$"),
+            ("Visit condition (V)", "V"),
+            ("Avoid condition (~)", "~"),
+            ("End Here (X)", "X"),
+            ("Other condition (C)", "C"),
+        ]
+        for label, sym in place_items:
+            place_menu.add_command(
+                label=f"Replace cell with {label}",
+                command=lambda s=sym: self._layout_place_symbol(pos, s, replace=True),
+            )
+        menu.add_cascade(label="Replace cell with", menu=place_menu)
+
+        add_menu = tk.Menu(menu, tearoff=0)
+        for label, sym in place_items:
+            add_menu.add_command(
+                label=f"Add {label} (stack)",
+                command=lambda s=sym: self._layout_place_symbol(pos, s, replace=False),
+            )
+        menu.add_cascade(label="Add entity to cell (overlap '?')", menu=add_menu)
+
+        # Connected group submenu
+        group_menu = tk.Menu(menu, tearoff=0)
+        used_letters = set(snap.group_letters.values()) if snap else set()
+        for existing_letter in sorted(used_letters):
+            group_menu.add_command(
+                label=f"Add to group '{existing_letter}'",
+                command=lambda l=existing_letter: self._layout_place_symbol(pos, l, replace=True),
+            )
+        next_letter = next((ch for ch in GROUP_LETTERS if ch not in used_letters), "A")
+        group_menu.add_command(
+            label=f"New connected group '{next_letter}'",
+            command=lambda l=next_letter: self._layout_place_symbol(pos, l, replace=True),
+        )
+        menu.add_cascade(label="Connected box group", menu=group_menu)
+
+        if entries:
+            menu.add_separator()
+            menu.add_command(
+                label=f"Clear cell ({pos[0]}, {pos[1]})",
+                command=lambda: self._layout_clear_cell(pos),
+            )
+
+        return menu
+
+    def _layout_place_symbol(self, pos: tuple[int, int], sym: str, replace: bool) -> None:
+        idx = self._get_active_level_index()
+        if not (0 <= idx < len(self.data)):
+            return
+        overrides = self._get_level_letter_overrides(idx)
+        set_cell_symbol(self.data[idx], pos, sym, replace_existing=replace, letter_overrides=overrides)
+        self.refresh_tree()
+        self._schedule_preview_update()
+        self._update_cell_inspector(pos, preserve_editor=False)
+
+    def _layout_clear_cell(self, pos: tuple[int, int]) -> None:
+        idx = self._get_active_level_index()
+        if not (0 <= idx < len(self.data)):
+            return
+        overrides = self._get_level_letter_overrides(idx)
+        clear_cell_entities(self.data[idx], pos, letter_overrides=overrides)
+        self.refresh_tree()
+        self._schedule_preview_update()
+        self._update_cell_inspector(pos, preserve_editor=False)
+
+    def _on_ascii_text_edited(self, _event=None) -> None:
+        if self._suppress_ascii_sync or self.layout_text is None:
+            return
+        if self._ascii_after_id is not None:
+            try:
+                self.root.after_cancel(self._ascii_after_id)
+            except Exception:
+                pass
+        self._ascii_after_id = self.root.after(150, self._commit_ascii_text)
+
+    def _commit_ascii_text(self) -> None:
+        self._ascii_after_id = None
+        if self.layout_text is None or not self.data:
+            return
+        idx = self._get_active_level_index()
+        raw_level = self.data[idx]
+        if not isinstance(raw_level, dict):
+            return
+
+        raw_text = self.layout_text.get("1.0", "end-1c")
+        lines = raw_text.split("\n")
+        overrides = self._get_level_letter_overrides(idx)
+        apply_ascii_lines_to_level(raw_level, lines, letter_overrides=overrides)
+
+        # Refresh tree, popups, grid canvas, and preview WITHOUT overwriting the user's text cursor
+        expanded = self._collect_expanded_paths()
+        self.tree.delete(*self.tree.get_children())
+        self.iid_to_path.clear()
+        self.path_to_iid.clear()
+        for l_idx, lvl in enumerate(self.data):
+            self.populate_tree_subtree(
+                self.tree, "", (l_idx,), lvl, expanded, self.iid_to_path, self.path_to_iid
+            )
+        for popup in list(self.popups):
+            popup.refresh()
+        self.refresh_layout_view(update_ascii=False)
+        self._schedule_preview_update()
+
+    def _update_cell_inspector(self, pos: tuple[int, int], preserve_editor: bool = False) -> None:
+        if self.left_mode != "layout":
+            return
+
+        # Show cell_box above editor_box
+        self.cell_box.pack_forget()
+        self.cell_box.pack(fill=tk.X, padx=8, pady=(0, 8), before=self.editor_box)
+
+        for child in self.cell_box.winfo_children():
+            child.destroy()
+
+        snap = self.layout_snapshot
+        entries: list[CellEntityRef] = snap.cell_entries.get(pos, []) if snap else []
+        sym = snap.cell_symbol.get(pos, ".") if snap else "."
+
+        self.cell_box.configure(text=f"Cell ({pos[0]}, {pos[1]})  [symbol: '{sym}']")
+
+        if not entries:
+            tk.Label(
+                self.cell_box,
+                text="Empty cell. Choose a quick action or right-click the tile.",
+                bg=self.BG_PANEL,
+                fg=self.FG_MUTED,
+                font=("Segoe UI", 9),
+                anchor=tk.W,
+            ).pack(fill=tk.X)
+        else:
+            for entry in entries:
+                row = tk.Frame(self.cell_box, bg="#2d2d30", pady=3, padx=6)
+                row.pack(fill=tk.X, pady=2)
+
+                tk.Label(
+                    row,
+                    text=f"[{entry.symbol}] {entry.label}",
+                    bg="#2d2d30",
+                    fg="#ffffff",
+                    font=("Consolas", 9),
+                    anchor=tk.W,
+                ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+                tk.Button(
+                    row,
+                    text="Edit",
+                    command=lambda p=entry.tree_path: self._inspect_path_in_place(p),
+                    bg=self.ACCENT,
+                    fg="#ffffff",
+                    relief=tk.FLAT,
+                    font=("Segoe UI", 8),
+                    padx=6,
+                ).pack(side=tk.LEFT, padx=2)
+
+                tk.Button(
+                    row,
+                    text="Focus",
+                    command=lambda p=entry.tree_path: self.focus_target_path(p),
+                    bg="#3e3e42",
+                    fg=self.FG_TEXT,
+                    relief=tk.FLAT,
+                    font=("Segoe UI", 8),
+                    padx=6,
+                ).pack(side=tk.LEFT, padx=2)
+
+        # Quick place row
+        qrow = tk.Frame(self.cell_box, bg=self.BG_PANEL)
+        qrow.pack(fill=tk.X, pady=(6, 0))
+        tk.Label(qrow, text="Set:", bg=self.BG_PANEL, fg=self.FG_MUTED, font=("Segoe UI", 8)).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        for q_sym in ("S", "#", "!", "$", "A", "V", "~", "X", "C"):
+            tk.Button(
+                qrow,
+                text=q_sym,
+                command=lambda s=q_sym: self._layout_place_symbol(pos, s, replace=True),
+                bg="#3e3e42",
+                fg=self.SYMBOL_COLORS.get(q_sym, "#ffffff"),
+                relief=tk.FLAT,
+                font=("Consolas", 9, "bold"),
+                width=2,
+            ).pack(side=tk.LEFT, padx=1)
+        tk.Button(
+            qrow,
+            text="Clear",
+            command=lambda: self._layout_clear_cell(pos),
+            bg="#8b2626",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 8),
+            padx=6,
+        ).pack(side=tk.RIGHT)
+
+        if not preserve_editor:
+            if len(entries) >= 1:
+                self._inspect_path_in_place(entries[0].tree_path)
+            else:
+                self._inspect_path_in_place((self._get_active_level_index(),))
+
+    def _inspect_path_in_place(self, path: tuple) -> None:
+        self.selected_path = path
+        self._update_right_panel(path)
 
     # -------------------------------------------------------------------------
     # Right panel: auto-saving inline editor & documentation
@@ -406,7 +1289,7 @@ class VisualLevelEditor:
             if self._get_active_level_index() != prev_lvl:
                 self._schedule_preview_update()
 
-    def _format_path_breadcrumb(self, path: tuple) -> str:
+    def format_path_breadcrumb(self, path: tuple) -> str:
         if not path:
             return "levels"
         parts = ["levels"]
@@ -418,7 +1301,7 @@ class VisualLevelEditor:
         return "".join(parts)
 
     def _update_right_panel(self, path: tuple) -> None:
-        self.path_label.configure(text=self._format_path_breadcrumb(path))
+        self.path_label.configure(text=self.format_path_breadcrumb(path))
 
         doc = format_spec_documentation(self.data, path)
         self.doc_text.configure(state=tk.NORMAL)
@@ -454,7 +1337,7 @@ class VisualLevelEditor:
             tk.Button(
                 action_row,
                 text=del_label,
-                command=lambda p=path: self._delete_node(p),
+                command=lambda p=path: self.delete_node(p),
                 bg="#8b2626",
                 fg="#ffffff",
                 activebackground="#a83232",
@@ -483,7 +1366,7 @@ class VisualLevelEditor:
             return 0 <= path[-1] < len(parent_list)
         return False
 
-    def _delete_node(self, path: tuple) -> None:
+    def delete_node(self, path: tuple) -> None:
         """Delete a dict field or list item at path."""
         if not self._can_delete_path(path):
             return
@@ -498,16 +1381,16 @@ class VisualLevelEditor:
             return
         path = self.iid_to_path.get(sel[0])
         if path is not None:
-            self._delete_node(path)
+            self.delete_node(path)
 
-    def _commit_inline_value(self, path: tuple, new_val) -> None:
-        """Auto-save value in memory, update tree labels in-place, and refresh preview."""
+    def _commit_inline_value(self, path: tuple, new_val: Any) -> None:
+        """Auto-save value in memory, update tree/popup labels in-place, and refresh preview."""
         set_value_at_path(self.data, path, new_val)
         self._refresh_node_label_in_place(path)
         self._schedule_preview_update()
 
-    def _apply_change(self, path: tuple, new_val, extra_expand: tuple | None = None) -> None:
-        """Apply structural/non-typing value change and refresh panel + preview."""
+    def _apply_change(self, path: tuple, new_val: Any, extra_expand: tuple | None = None) -> None:
+        """Apply structural/non-typing value change and refresh panels + preview."""
         expanded = self._collect_expanded_paths()
         if extra_expand is not None:
             expanded.add(extra_expand)
@@ -516,7 +1399,7 @@ class VisualLevelEditor:
         self.select_path(path)
         self._schedule_preview_update()
 
-    def _build_scalar_editor(self, path: tuple, val, spec) -> None:
+    def _build_scalar_editor(self, path: tuple, val: Any, spec) -> None:
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
         row.pack(fill=tk.X)
 
@@ -565,15 +1448,14 @@ class VisualLevelEditor:
             padx=8,
         ).pack(side=tk.LEFT, padx=(6, 0))
 
-        err_lbl = tk.Label(
+        tk.Label(
             self.editor_box,
             textvariable=err_var,
             bg=self.BG_PANEL,
             fg=self.FG_ERROR,
             font=("Segoe UI", 8),
             anchor=tk.W,
-        )
-        err_lbl.pack(fill=tk.X, pady=(2, 0))
+        ).pack(fill=tk.X, pady=(2, 0))
 
         if spec.enum_options:
             presets_row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
@@ -597,7 +1479,7 @@ class VisualLevelEditor:
                     padx=6,
                 ).pack(side=tk.LEFT, padx=2)
 
-    def _build_enum_editor(self, path: tuple, val, spec) -> None:
+    def _build_enum_editor(self, path: tuple, val: Any, spec) -> None:
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
         row.pack(fill=tk.X)
 
@@ -609,7 +1491,7 @@ class VisualLevelEditor:
         def on_selected(_evt=None) -> None:
             chosen = combo_var.get()
             parent = get_value_at_path(self.data, path[:-1])
-            if path[-1] == "check" and isinstance(parent, dict):
+            if path and path[-1] == "check" and isinstance(parent, dict):
                 self._apply_condition_check_template(path[:-1], chosen)
             else:
                 self._apply_change(path, chosen)
@@ -626,7 +1508,7 @@ class VisualLevelEditor:
             padx=8,
         ).pack(side=tk.LEFT, padx=(6, 0))
 
-    def _build_bool_editor(self, path: tuple, val) -> None:
+    def _build_bool_editor(self, path: tuple, val: Any) -> None:
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
         row.pack(fill=tk.X)
         for label, target in (("True", True), ("False", False)):
@@ -642,7 +1524,7 @@ class VisualLevelEditor:
                 pady=4,
             ).pack(side=tk.LEFT, padx=3)
 
-    def _build_sides_editor(self, path: tuple, val) -> None:
+    def _build_sides_editor(self, path: tuple, val: Any) -> None:
         current = set(parse_sides(val, default_all=False)) if val else set()
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
         row.pack(fill=tk.X)
@@ -774,10 +1656,9 @@ class VisualLevelEditor:
         key = path[-1] if path and isinstance(path[-1], str) else ""
         if key in ("conditions", "items"):
             check_var = tk.StringVar(value="visit")
-            combo = ttk.Combobox(
+            ttk.Combobox(
                 row, textvariable=check_var, values=list(CONDITION_CHECKS), state="readonly", width=16
-            )
-            combo.pack(side=tk.LEFT)
+            ).pack(side=tk.LEFT)
             tk.Button(
                 row,
                 text="+ Add Condition",
@@ -842,21 +1723,29 @@ class VisualLevelEditor:
         self.selected_path = path
         self._update_right_panel(path)
 
-        menu = self._build_context_menu(path)
+        menu = self.build_context_menu(path, in_popup=None)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
 
-    def _build_context_menu(self, path: tuple) -> tk.Menu:
-        menu = tk.Menu(self.root, tearoff=0)
+    def build_context_menu(self, path: tuple, in_popup: TreePopupWindow | None = None) -> tk.Menu:
+        parent_widget = in_popup.win if in_popup is not None else self.root
+        menu = tk.Menu(parent_widget, tearoff=0)
         val = get_value_at_path(self.data, path)
         spec = resolve_node_spec(self.data, path)
+
+        if isinstance(val, (dict, list)):
+            menu.add_command(
+                label="Open in Popup Window",
+                command=lambda p=path: self.open_popup_for_path(p),
+            )
+            menu.add_separator()
 
         if spec.enum_options:
             for opt_val, opt_desc in spec.enum_options:
                 short_desc = opt_desc if len(opt_desc) <= 45 else opt_desc[:42] + "..."
-                if path[-1] == "check":
+                if path and path[-1] == "check":
                     menu.add_command(
                         label=f"Set '{opt_val}' — {short_desc}",
                         command=lambda v=opt_val: self._apply_condition_check_template(path[:-1], v),
@@ -935,7 +1824,7 @@ class VisualLevelEditor:
                     menu.add_command(label="Move up", command=lambda: self._move_list_item(parent_path, idx, -1))
                 if idx < len(parent_list) - 1:
                     menu.add_command(label="Move down", command=lambda: self._move_list_item(parent_path, idx, 1))
-                menu.add_command(label="Delete item", command=lambda: self._delete_node(path))
+                menu.add_command(label="Delete item", command=lambda: self.delete_node(path))
                 menu.add_separator()
 
         if len(path) >= 2 and isinstance(path[-1], str):
@@ -946,7 +1835,7 @@ class VisualLevelEditor:
             if self._can_delete_path(path):
                 menu.add_command(
                     label="Delete field",
-                    command=lambda: self._delete_node(path),
+                    command=lambda: self.delete_node(path),
                 )
 
         if len(path) == 1:
@@ -981,7 +1870,7 @@ class VisualLevelEditor:
         ordered = [s for s in ALL_SIDES if s in current]
         self._apply_change(path, ordered, extra_expand=path)
 
-    def _append_list_item(self, list_path: tuple, item) -> None:
+    def _append_list_item(self, list_path: tuple, item: Any) -> None:
         target_list = self.data if list_path == () else get_value_at_path(self.data, list_path)
         if not isinstance(target_list, list):
             return
@@ -998,7 +1887,7 @@ class VisualLevelEditor:
     def _append_default_list_item(self, list_path: tuple) -> None:
         key = list_path[-1] if list_path and isinstance(list_path[-1], str) else ""
         if list_path == ():
-            item = create_empty_level()
+            item: Any = create_empty_level()
         elif key in ("walls", "poison"):
             item = create_empty_barrier()
         elif key == "movable":
@@ -1120,11 +2009,10 @@ class VisualLevelEditor:
         win.transient(self.root)
         win.protocol("WM_DELETE_WINDOW", self._close_fast_preview)
 
-        # Header bar directly above the preview viewport with hints button aligned top-right
         top_bar = tk.Frame(win, bg="#141414")
         top_bar.pack(side=tk.TOP, fill=tk.X)
 
-        status_lbl = tk.Label(
+        tk.Label(
             top_bar,
             textvariable=self.preview_status_var,
             bg="#141414",
@@ -1132,8 +2020,7 @@ class VisualLevelEditor:
             font=("Segoe UI", 9),
             anchor=tk.W,
             padx=8,
-        )
-        status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         self.preview_hints_btn = tk.Button(
             top_bar,
@@ -1222,15 +2109,14 @@ class VisualLevelEditor:
 
     def _render_preview_now(self) -> None:
         self._preview_after_id = None
-        if (
-            self.preview_win is None
-            or not self.preview_win.winfo_exists()
-            or self.preview_canvas is None
-        ):
+        preview_win = self.preview_win
+        preview_canvas = self.preview_canvas
+        if preview_win is None or not preview_win.winfo_exists() or preview_canvas is None:
             return
 
         if not self.data:
-            self.preview_canvas.delete("all")
+            preview_canvas.delete("all")
+            self._preview_image_id = None
             self.preview_status_var.set("No level data")
             return
 
@@ -1239,11 +2125,11 @@ class VisualLevelEditor:
         if not isinstance(raw_level, dict):
             return
 
-        canvas_w = self.preview_canvas.winfo_width()
-        canvas_h = self.preview_canvas.winfo_height()
+        canvas_w = preview_canvas.winfo_width()
+        canvas_h = preview_canvas.winfo_height()
         if canvas_w <= 1 or canvas_h <= 1:
-            canvas_w = max(320, self.preview_win.winfo_width())
-            canvas_h = max(200, self.preview_win.winfo_height() - 30)
+            canvas_w = max(320, preview_win.winfo_width())
+            canvas_h = max(200, preview_win.winfo_height() - 30)
 
         try:
             lvl_copy = copy.deepcopy(raw_level)
@@ -1311,12 +2197,10 @@ class VisualLevelEditor:
             self._preview_photo = photo
 
             if self._preview_image_id is None:
-                self._preview_image_id = self.preview_canvas.create_image(
-                    0, 0, anchor=tk.NW, image=photo
-                )
+                self._preview_image_id = preview_canvas.create_image(0, 0, anchor=tk.NW, image=photo)
             else:
-                self.preview_canvas.itemconfigure(self._preview_image_id, image=photo)
-            self.preview_canvas.update_idletasks()
+                preview_canvas.itemconfigure(self._preview_image_id, image=photo)
+            preview_canvas.update_idletasks()
 
             lvl_name = raw_level.get("name") or f"Level {idx + 1}"
             self.preview_status_var.set(f"{lvl_name} ({cols}x{rows}) — Live Preview (No Player)")
@@ -1328,9 +2212,16 @@ class VisualLevelEditor:
     # Toolbar file & testing actions
     # -------------------------------------------------------------------------
 
+    def _close_all_popups(self) -> None:
+        for popup in list(self.popups):
+            popup.close()
+
     def on_new(self) -> None:
+        self._close_all_popups()
+        self.letter_overrides_by_level.clear()
         self.current_file = None
         self.data = [create_empty_level()]
+        self.selected_cell = (0, 0) if self.left_mode == "layout" else None
         self.refresh_tree(expand_paths={(), (0,)})
         self.select_path((0,))
         self.status_var.set("New unsaved Level 1 (Auto-save enabled)")
@@ -1344,7 +2235,10 @@ class VisualLevelEditor:
             else:
                 loaded = json.loads(raw)
                 self.data = [loaded] if isinstance(loaded, dict) else loaded
+            self._close_all_popups()
+            self.letter_overrides_by_level.clear()
             self.current_file = path
+            self.selected_cell = (0, 0) if self.left_mode == "layout" else None
             self.refresh_tree(expand_paths={(), (0,)})
             self.select_path((0,))
             self.status_var.set(f"Loaded: {path.name} (Auto-save enabled)")
