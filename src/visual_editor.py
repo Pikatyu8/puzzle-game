@@ -2456,7 +2456,7 @@ class VisualLevelEditor:
         if chosen:
             self.load_file(Path(chosen))
 
-    def _write_json(self, target_path: Path) -> bool:
+    def _write_json(self, target_path: Path, update_current: bool = True) -> bool:
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
             payload = self.data[0] if len(self.data) == 1 and target_path.name == EDIT_LEVEL_FILENAME else self.data
@@ -2464,8 +2464,9 @@ class VisualLevelEditor:
                 json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
-            self.current_file = target_path
-            self.status_var.set(f"Saved: {target_path.name}")
+            if update_current:
+                self.current_file = target_path
+                self.status_var.set(f"Saved: {target_path.name}")
             return True
         except Exception as exc:
             messagebox.showerror("Save Failed", f"Could not write {target_path}:\n{exc}")
@@ -2519,13 +2520,24 @@ class VisualLevelEditor:
             messagebox.showinfo("Validation Result", report)
 
     def on_launch_game(self) -> None:
+        if not self.data:
+            return
+        idx = self._get_active_level_index()
+        errs, _warns = collect_validation_messages(self.data[idx])
+        if errs:
+            messagebox.showerror(
+                "Cannot Launch Level",
+                f"Level {idx + 1} has validation errors:\n\n" + "\n".join(f"- {e}" for e in errs),
+            )
+            return
+
         edit_path = get_level_file_path(EDIT_LEVEL_FILENAME, is_internal=False)
-        if not self._write_json(edit_path):
+        if not self._write_json(edit_path, update_current=False):
             return
         try:
-            cmd = build_launch_command("src.game", "--edit-direct")
+            cmd = build_launch_command("src.game", "--edit-direct", str(idx))
             subprocess.Popen(cmd, cwd=str(get_external_root()))
-            self.status_var.set("Launched game in Editor Mode")
+            self.status_var.set(f"Launched game (Level {idx + 1})")
         except Exception as exc:
             messagebox.showerror("Launch Failed", f"Could not start game:\n{exc}")
 

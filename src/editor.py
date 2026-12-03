@@ -208,8 +208,8 @@ def validate_level(level_data: dict) -> bool:
     return len(errors) == 0
 
 
-def reload_edit_level(process_func) -> list[dict] | None:
-    """Reload, validate, and process the level from edit_user_level.json."""
+def reload_edit_level(process_func, target_idx: int | None = None) -> list[dict] | None:
+    """Reload, validate, and process the level(s) from edit_user_level.json."""
     print("\n" + "=" * 40)
     print("[EDITOR] Reloading level...")
     print("=" * 40)
@@ -223,7 +223,13 @@ def reload_edit_level(process_func) -> list[dict] | None:
         level.pop("_examples", None)
         level.pop("_note", None)
 
-    for i, level in enumerate(data):
+    if target_idx is not None and 0 <= target_idx < len(data):
+        indices_to_validate = [target_idx]
+    else:
+        indices_to_validate = list(range(len(data)))
+
+    for i in indices_to_validate:
+        level = data[i]
         print(f"\n[EDITOR] Validating level {i + 1}: {level.get('name', 'Unnamed')}")
         if not validate_level(level):
             print("[EDITOR] Level contains validation errors!")

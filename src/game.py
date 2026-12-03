@@ -218,10 +218,10 @@ def run_game(
                 continue
 
             if event.key == pygame.K_RETURN and editor_mode:
-                new_levels = editor.reload_edit_level(process_level_data)
+                new_levels = editor.reload_edit_level(process_level_data, target_idx=current_idx)
                 if new_levels:
                     levels = new_levels
-                    current_idx = 0
+                    current_idx = max(0, min(current_idx, len(levels) - 1))
                     load_level(current_idx, clear_history=True)
                 continue
 
@@ -412,10 +412,19 @@ def main() -> None:
         return
 
     if "--edit-direct" in sys.argv:
+        flag_idx = sys.argv.index("--edit-direct")
+        target_idx = 0
+        if flag_idx + 1 < len(sys.argv) and not sys.argv[flag_idx + 1].startswith("--"):
+            try:
+                target_idx = int(sys.argv[flag_idx + 1])
+            except ValueError:
+                target_idx = 0
+
         editor.print_editor_help()
-        levels = editor.reload_edit_level(process_level_data)
+        levels = editor.reload_edit_level(process_level_data, target_idx=target_idx)
         if levels:
-            run_game(levels, 0, hints_enabled=True, edit_mode_enabled=True)
+            clamped_idx = max(0, min(target_idx, len(levels) - 1))
+            run_game(levels, clamped_idx, hints_enabled=True, edit_mode_enabled=True)
         else:
             print("[ERROR] Could not start editor mode.")
             sys.exit(1)
