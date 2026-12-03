@@ -1,0 +1,58 @@
+[
+  {
+    "name": "",
+    "type": "",
+    "grid": {
+      "cols": 3,
+      "rows": 9
+    },
+    "start": [
+      0,
+      0
+    ],
+    "gamemodes": {
+      "grab_boxes": true
+    },
+    "ans": "",
+    "conditions": [],
+    "movable": [],
+    "walls": [
+      {
+        "cells": {
+          "individual_cells": [],
+          "area": {
+            "from": [
+              1,
+              2
+            ],
+            "to": [
+              2,
+              2
+            ]
+          },
+          "crop": {
+            "from": [
+              null,
+              null
+            ],
+            "to": [
+              null,
+              null
+            ]
+          }
+        },
+        "mode": "fill",
+        "sides": [
+          "up",
+          "down",
+          "left",
+          "right"
+        ],
+        "blocks": "exit_only",
+        "box_blocks": "exit_only"
+      }
+    ],
+    "poison": [],
+    "hint": ""
+  }
+]

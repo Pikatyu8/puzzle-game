@@ -55,6 +55,7 @@ SEQUENCE_MODES = tuple(SEQUENCE_MODE_SYMBOLS.keys())
 
 GROUP_LOGICS = ("AND", "OR", "NOT", "XOR")
 BARRIER_BLOCK_MODES = ("both", "exit_only", "entry_only")
+BARRIER_BOX_BLOCK_MODES = ("both", "exit_only", "entry_only", "none")
 
 BLOCK_TYPE_MAP = {
     "both": "both",
@@ -65,6 +66,8 @@ BLOCK_TYPE_MAP = {
     "outer": "outer",
     "entry": "outer",
     "entry_only": "outer",
+    "none": "none",
+    "passable": "none",
 }
 
 BARRIER_FILL_MODES = ("fill", "perimeter")
@@ -170,6 +173,7 @@ def create_empty_barrier() -> dict:
         "mode": "fill",
         "sides": ["up", "down", "left", "right"],
         "blocks": "both",
+        "box_blocks": "both",
     }
 
 
@@ -552,7 +556,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         name="barrier",
         value_type="dict",
         description="Directional barrier definition placed on cell edges.",
-        optional_children=("cells", "mode", "sides", "blocks"),
+        optional_children=("cells", "mode", "sides", "blocks", "box_blocks"),
         default_factory=create_empty_barrier,
     ),
     "sides": FieldSpec(
@@ -570,11 +574,23 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     "blocks": FieldSpec(
         name="blocks",
         value_type="enum",
-        description="Direction of movement blocked/triggered by this barrier edge.",
+        description="Direction of player movement blocked/triggered by this barrier edge.",
         enum_options=(
-            ("both", "Blocks/kills when crossing the edge in either direction."),
-            ("exit_only", "Blocks/kills only when exiting the cell through this edge (legacy: 'inner')."),
-            ("entry_only", "Blocks/kills only when entering the cell through this edge (legacy: 'outer')."),
+            ("both", "Blocks/kills player when crossing the edge in either direction."),
+            ("exit_only", "Blocks/kills player only when exiting the cell through this edge (legacy: 'inner')."),
+            ("entry_only", "Blocks/kills player only when entering the cell through this edge (legacy: 'outer')."),
+        ),
+        default_factory=lambda: "both",
+    ),
+    "box_blocks": FieldSpec(
+        name="box_blocks",
+        value_type="enum",
+        description="Controls how this barrier blocks movable boxes (shown as orange triangular indicators).",
+        enum_options=(
+            ("both", "Blocks boxes from crossing in either direction (default)."),
+            ("exit_only", "Blocks boxes only when exiting the cell (orange inward triangle; boxes can enter)."),
+            ("entry_only", "Blocks boxes only when entering the cell (orange outward triangle; boxes can exit)."),
+            ("none", "Passable for boxes from any side (double orange triangles)."),
         ),
         default_factory=lambda: "both",
     ),

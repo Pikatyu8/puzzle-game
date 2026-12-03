@@ -11,6 +11,7 @@ from .config import (
     COLOR_CONDITION_HINT,
     COLOR_DEV_COORDS,
     COLOR_EDITOR_BG,
+    COLOR_EDITOR_HIGHLIGHT,
     COLOR_EDITOR_HINT,
     COLOR_EDITOR_MODE,
     COLOR_GLOBAL_DEFAULT,
@@ -216,12 +217,54 @@ def draw_grid(surface: pygame.Surface, width: int, height: int, cell_size: int) 
         pygame.draw.line(surface, COLOR_GRID, (0, y), (width, y))
 
 
+def _draw_barrier_triangle(
+    surface: pygame.Surface,
+    start: tuple[int, int],
+    end: tuple[int, int],
+    side: str,
+    direction_mode: str,
+    color: tuple[int, int, int],
+    along_offset: float = 0.0,
+) -> None:
+    """Draw a directional passability triangle on a cell edge."""
+    mid_x = (start[0] + end[0]) / 2
+    mid_y = (start[1] + end[1]) / 2
+    if side in (UP, DOWN):
+        mid_x += along_offset
+    elif side in (LEFT, RIGHT):
+        mid_y += along_offset
+
+    offset = 6
+    if side == UP:
+        dy = -offset if direction_mode == "outer" else offset
+        pts = [(mid_x, mid_y + dy), (mid_x - 4, mid_y), (mid_x + 4, mid_y)]
+    elif side == DOWN:
+        dy = offset if direction_mode == "outer" else -offset
+        pts = [(mid_x, mid_y + dy), (mid_x - 4, mid_y), (mid_x + 4, mid_y)]
+    elif side == LEFT:
+        dx = -offset if direction_mode == "outer" else offset
+        pts = [(mid_x + dx, mid_y), (mid_x, mid_y - 4), (mid_x, mid_y + 4)]
+    elif side == RIGHT:
+        dx = offset if direction_mode == "outer" else -offset
+        pts = [(mid_x + dx, mid_y), (mid_x, mid_y - 4), (mid_x, mid_y + 4)]
+    else:
+        return
+    pygame.draw.polygon(surface, color, pts)
+
+
 def draw_barriers(surface: pygame.Surface, barriers_data, color: tuple[int, int, int], cell_size: int) -> None:
-    """Draw wall or poison directional barriers on cell edges."""
+    """Draw wall or poison directional barriers and optional orange box-passability indicators."""
     if not barriers_data:
         return
 
-    for b_pos, side, b_type in barriers_data:
+    along_shift = min(6.0, cell_size * 0.18)
+
+    for barrier in barriers_data:
+        b_pos = barrier[0]
+        side = barrier[1]
+        b_type = barrier[2]
+        box_type = barrier[3] if len(barrier) >= 4 else "both"
+
         px, py = b_pos
         x, y = px * cell_size, py * cell_size
 
@@ -238,25 +281,26 @@ def draw_barriers(surface: pygame.Surface, barriers_data, color: tuple[int, int,
 
         pygame.draw.line(surface, color, start, end, 5 if b_type == "both" else 3)
 
-        if b_type != "both":
-            mid_x = (start[0] + end[0]) / 2
-            mid_y = (start[1] + end[1]) / 2
-            offset = 6
-            if side == UP:
-                dy = -offset if b_type == "outer" else offset
-                pts = [(mid_x, mid_y + dy), (mid_x - 4, mid_y), (mid_x + 4, mid_y)]
-            elif side == DOWN:
-                dy = offset if b_type == "outer" else -offset
-                pts = [(mid_x, mid_y + dy), (mid_x - 4, mid_y), (mid_x + 4, mid_y)]
-            elif side == LEFT:
-                dx = -offset if b_type == "outer" else offset
-                pts = [(mid_x + dx, mid_y), (mid_x, mid_y - 4), (mid_x, mid_y + 4)]
-            elif side == RIGHT:
-                dx = offset if b_type == "outer" else -offset
-                pts = [(mid_x + dx, mid_y), (mid_x, mid_y - 4), (mid_x, mid_y + 4)]
-            else:
-                continue
-            pygame.draw.polygon(surface, color, pts)
+        has_player_tri = b_type in ("inner", "outer")
+        has_box_tri = box_type in ("inner", "outer", "none")
+
+        player_offset = -along_shift if (has_player_tri and has_box_tri) else 0.0
+        box_offset = along_shift if (has_player_tri and has_box_tri) else 0.0
+
+        if has_player_tri:
+            _draw_barrier_triangle(surface, start, end, side, b_type, color, along_offset=player_offset)
+
+        if box_type in ("inner", "outer"):
+            _draw_barrier_triangle(
+                surface, start, end, side, box_type, COLOR_MOVABLE, along_offset=box_offset
+            )
+        elif box_type == "none":
+            _draw_barrier_triangle(
+                surface, start, end, side, "inner", COLOR_MOVABLE, along_offset=box_offset
+            )
+            _draw_barrier_triangle(
+                surface, start, end, side, "outer", COLOR_MOVABLE, along_offset=box_offset
+            )
 
 
 def draw_step_numbers(surface: pygame.Surface, path_positions: list[tuple[int, int]], cell_size: int) -> None:
@@ -469,6 +513,20 @@ def draw_requirements(surface: pygame.Surface, requirements: dict, cell_size: in
                 surface.blit(ts, ts.get_rect(center=(cx, cy)))
 
 
+def draw_highlight_cells(
+    surface: pygame.Surface,
+    highlight_cells: list[tuple[int, int]] | None,
+    cell_size: int,
+) -> None:
+    """Overlay semi-transparent purple highlight on cells selected in the editor tree."""
+    if not highlight_cells:
+        return
+    overlay = pygame.Surface((cell_size, cell_size), pygame.SRCALPHA)
+    overlay.fill(COLOR_EDITOR_HIGHLIGHT)
+    for cx, cy in highlight_cells:
+        surface.blit(overlay, (cx * cell_size, cy * cell_size))
+
+
 def draw_dev_coords(surface: pygame.Surface, cols: int, rows: int, cell_size: int) -> None:
     """Draw developer coordinate labels in the bottom-right corner of each cell."""
     font = get_font(max(12, cell_size // 3), bold=True)
@@ -565,6 +623,7 @@ def render_level_to_surface(
     show_requirements: bool = True,
     level_requirements: dict | None = None,
     global_requirements: list[dict] | None = None,
+    highlight_cells: list[tuple[int, int]] | None = None,
     show_dev_coords: bool = False,
     editor_mode: bool = False,
     grabbing: bool = False,
@@ -594,6 +653,9 @@ def render_level_to_surface(
 
     if show_requirements and level_requirements:
         draw_requirements(game_surface, level_requirements, layout.cell_size)
+
+    if highlight_cells:
+        draw_highlight_cells(game_surface, highlight_cells, layout.cell_size)
 
     if show_dev_coords:
         draw_dev_coords(game_surface, layout.grid_cols, layout.grid_rows, layout.cell_size)

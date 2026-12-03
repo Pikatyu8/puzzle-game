@@ -26,24 +26,45 @@ class Barrier(NamedTuple):
     pos: tuple[int, int]
     side: str
     barrier_type: str  # "inner" (exit_only), "outer" (entry_only), or "both"
+    box_barrier_type: str = "both"  # "inner", "outer", "both", or "none"
 
 
 class BarrierParser:
     """Parses barrier definitions supporting both current dict and legacy list formats."""
 
     @classmethod
-    def normalize_barrier_type(cls, raw_type, default_type: str = "both") -> str:
-        """Map readable and legacy barrier direction labels to 'inner'/'outer'/'both'."""
+    def normalize_barrier_type(
+        cls,
+        raw_type,
+        default_type: str = "both",
+        allow_none: bool = False,
+    ) -> str:
+        """Map readable and legacy barrier direction labels to 'inner'/'outer'/'both' (or 'none')."""
         if not isinstance(raw_type, str):
             return default_type
-        return BLOCK_TYPE_MAP.get(raw_type.strip().lower(), default_type)
+        mapped = BLOCK_TYPE_MAP.get(raw_type.strip().lower(), default_type)
+        if mapped == "none" and not allow_none:
+            return default_type
+        return mapped
 
     @classmethod
     def is_new_format(cls, item) -> bool:
         """Return True if item matches the dictionary-based barrier format."""
         return isinstance(item, dict) and any(
             key in item
-            for key in ("cell", "cells", "range", "ranges", "type", "blocks", "sides", "mode", "fill_mode")
+            for key in (
+                "cell",
+                "cells",
+                "range",
+                "ranges",
+                "type",
+                "blocks",
+                "box_blocks",
+                "box_type",
+                "sides",
+                "mode",
+                "fill_mode",
+            )
         )
 
     @classmethod
@@ -87,6 +108,7 @@ class BarrierParser:
         mode: str,
         sides: list[str],
         b_type: str,
+        box_type: str,
         except_set: set[tuple[tuple[int, int], str]],
     ) -> list[Barrier]:
         """Parse the self-explanatory {'individual_cells', 'area', 'crop', 'preset'} cells dict."""
@@ -104,14 +126,14 @@ class BarrierParser:
                     if cell not in crop_cells:
                         for side in sides:
                             if (cell, side) not in except_set:
-                                barriers.append(Barrier(cell, side, b_type))
+                                barriers.append(Barrier(cell, side, b_type, box_type))
 
             for area_key in ("area", "areas"):
                 if area_key in cells_dict and cells_dict[area_key] is not None:
                     for start, end in extract_area_rects(cells_dict[area_key]):
                         for coords, side in generate_perimeter_edges(start, end, sides):
                             if coords not in crop_cells and (coords, side) not in except_set:
-                                barriers.append(Barrier(coords, side, b_type))
+                                barriers.append(Barrier(coords, side, b_type, box_type))
 
             preset = cells_dict.get("preset")
             if isinstance(preset, str) and preset:
@@ -119,12 +141,12 @@ class BarrierParser:
                     if cell not in crop_cells:
                         for side in sides:
                             if (cell, side) not in except_set:
-                                barriers.append(Barrier(cell, side, b_type))
+                                barriers.append(Barrier(cell, side, b_type, box_type))
         else:
             for cell in resolve_cell_selector(cells_dict):
                 for side in sides:
                     if (cell, side) not in except_set:
-                        barriers.append(Barrier(cell, side, b_type))
+                        barriers.append(Barrier(cell, side, b_type, box_type))
 
         return barriers
 
@@ -136,14 +158,18 @@ class BarrierParser:
 
         barriers: list[Barrier] = []
         raw_type = item.get("blocks", item.get("type", default_type))
-        b_type = cls.normalize_barrier_type(raw_type, default_type=default_type)
+        b_type = cls.normalize_barrier_type(raw_type, default_type=default_type, allow_none=False)
+        raw_box_type = item.get("box_blocks", item.get("box_type", "both"))
+        box_type = cls.normalize_barrier_type(raw_box_type, default_type="both", allow_none=True)
         mode = item.get("fill_mode", item.get("mode", "fill")) or "fill"
         sides = parse_sides(item.get("sides", "all"))
         except_set = cls._collect_except_edges(item.get("except", []) or [], b_type)
 
         if "cells" in item and isinstance(item["cells"], dict):
             barriers.extend(
-                cls._parse_structured_cells(item["cells"], mode, sides, b_type, except_set)
+                cls._parse_structured_cells(
+                    item["cells"], mode, sides, b_type, box_type, except_set
+                )
             )
 
         # Also handle legacy/sibling cell/range/ranges fields (and list-style 'cells')
@@ -157,18 +183,18 @@ class BarrierParser:
                 cell = target[1]
                 for side in sides:
                     if (cell, side) not in except_set:
-                        barriers.append(Barrier(cell, side, b_type))
+                        barriers.append(Barrier(cell, side, b_type, box_type))
             elif target[0] == "range":
                 start, end = target[1], target[2]
                 if mode == "perimeter":
                     for coords, side in generate_perimeter_edges(start, end, sides):
                         if (coords, side) not in except_set:
-                            barriers.append(Barrier(coords, side, b_type))
+                            barriers.append(Barrier(coords, side, b_type, box_type))
                 else:
                     for cell in generate_rect_cells(start, end):
                         for side in sides:
                             if (cell, side) not in except_set:
-                                barriers.append(Barrier(cell, side, b_type))
+                                barriers.append(Barrier(cell, side, b_type, box_type))
 
         return barriers
 
@@ -242,12 +268,26 @@ class BarrierParser:
         return barriers
 
 
-def is_exit_blocked(current_pos: tuple[int, int] | list[int], move_dir: str, barriers_data) -> bool:
+def _effective_barrier_type(barrier, for_box: bool = False) -> str:
+    if for_box:
+        return barrier[3] if len(barrier) >= 4 else barrier[2]
+    return barrier[2]
+
+
+def is_exit_blocked(
+    current_pos: tuple[int, int] | list[int],
+    move_dir: str,
+    barriers_data,
+    for_box: bool = False,
+) -> bool:
     """Return True if exiting current_pos toward move_dir hits an inner/both barrier."""
     if not barriers_data:
         return False
     pos = tuple(current_pos)
-    for b_pos, b_side, b_type in barriers_data:
+    for barrier in barriers_data:
+        b_pos = barrier[0]
+        b_side = barrier[1]
+        b_type = _effective_barrier_type(barrier, for_box=for_box)
         if pos == b_pos and b_side == move_dir and b_type in ("inner", "both"):
             return True
     return False
@@ -259,6 +299,7 @@ def is_entry_blocked(
     barriers_data,
     grid_cols: int | None = None,
     grid_rows: int | None = None,
+    for_box: bool = False,
 ) -> bool:
     """Return True if entering next_pos along move_dir hits an outer/both barrier."""
     if not barriers_data:
@@ -268,7 +309,10 @@ def is_entry_blocked(
 
     pos = tuple(next_pos)
     entry_side = opposite_side(move_dir)
-    for b_pos, b_side, b_type in barriers_data:
+    for barrier in barriers_data:
+        b_pos = barrier[0]
+        b_side = barrier[1]
+        b_type = _effective_barrier_type(barrier, for_box=for_box)
         if pos == b_pos and b_side == entry_side and b_type in ("outer", "both"):
             return True
     return False
@@ -278,6 +322,7 @@ def is_path_clear(
     current_pos: tuple[int, int] | list[int],
     next_pos: tuple[int, int] | list[int],
     barriers_data,
+    for_box: bool = False,
 ) -> bool:
     """Return True if moving between two adjacent cells does not cross any barrier."""
     if not barriers_data:
@@ -287,8 +332,8 @@ def is_path_clear(
     if not move_dir:
         return True
 
-    if is_exit_blocked(current_pos, move_dir, barriers_data):
+    if is_exit_blocked(current_pos, move_dir, barriers_data, for_box=for_box):
         return False
-    if is_entry_blocked(next_pos, move_dir, barriers_data):
+    if is_entry_blocked(next_pos, move_dir, barriers_data, for_box=for_box):
         return False
     return True

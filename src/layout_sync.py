@@ -8,11 +8,13 @@ from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS
 from .geometry import (
     ALL_SIDES,
     extract_target_cells,
+    generate_rect_cells,
     is_coord,
     parse_bool,
     parse_grid_dims,
     parse_sides,
     resolve_cell_selector,
+    resolve_named_cells,
     to_coord,
 )
 from .level_schema import create_empty_condition, create_empty_movable
@@ -203,7 +205,7 @@ def inspect_level_data(
                         tree_path=(level_idx, field_name, idx),
                         item_ref=item,
                         label=f"{field_name}[{idx}] ({_format_sides_summary(sides)})",
-                        focus_properties=("sides", "blocks", "mode", "cells"),
+                        focus_properties=("sides", "blocks", "box_blocks", "mode", "cells"),
                     )
                 )
 
@@ -446,6 +448,10 @@ def _is_simple_barrier(item: dict) -> bool:
         and item.get("fill_mode", item.get("mode", "fill")) == "fill"
         and set(parse_sides(item.get("sides", "all"))) == set(ALL_SIDES)
         and BarrierParser.normalize_barrier_type(item.get("blocks", item.get("type", "both"))) == "both"
+        and BarrierParser.normalize_barrier_type(
+            item.get("box_blocks", item.get("box_type", "both")), allow_none=True
+        )
+        == "both"
     )
 
 
@@ -701,3 +707,169 @@ def apply_ascii_lines_to_level(
 
     _prune_empty_entities(level_data, new_cols, new_rows)
     _rebuild_letter_overrides(level_data, old_letter_by_id, overrides)
+
+
+def _resolve_selector_subpath(
+    selector_dict: dict,
+    sub_rel: tuple,
+    cols: int,
+    rows: int,
+) -> list[tuple[int, int]]:
+    """Resolve cells represented by a structured selector or a specific child sub-path."""
+    if not sub_rel:
+        return resolve_cell_selector(selector_dict, cols, rows)
+
+    head = sub_rel[0]
+    if head == "individual_cells":
+        ind = selector_dict.get("individual_cells")
+        if isinstance(ind, list):
+            if len(sub_rel) >= 2 and isinstance(sub_rel[1], int):
+                idx = sub_rel[1]
+                if 0 <= idx < len(ind) and is_coord(ind[idx]):
+                    return [to_coord(ind[idx])]
+                return []
+            return [to_coord(c) for c in ind if is_coord(c)]
+        return []
+
+    if head in ("area", "areas", "crop", "crops"):
+        sub_val = selector_dict.get(head)
+        if isinstance(sub_val, dict):
+            if "from" in sub_val or "to" in sub_val:
+                if len(sub_rel) >= 2 and sub_rel[1] in ("from", "to"):
+                    corner = sub_val.get(sub_rel[1])
+                    return [to_coord(corner)] if is_coord(corner) else []
+                f_val, t_val = sub_val.get("from"), sub_val.get("to")
+                if is_coord(f_val) and is_coord(t_val):
+                    return generate_rect_cells(f_val, t_val)
+                return []
+            return _resolve_selector_subpath(sub_val, sub_rel[1:], cols, rows)
+        if isinstance(sub_val, list):
+            if len(sub_rel) >= 2 and isinstance(sub_rel[1], int):
+                idx = sub_rel[1]
+                if 0 <= idx < len(sub_val):
+                    elem = sub_val[idx]
+                    if isinstance(elem, dict) and len(sub_rel) >= 3 and sub_rel[2] in ("from", "to"):
+                        corner = elem.get(sub_rel[2])
+                        return [to_coord(corner)] if is_coord(corner) else []
+                    return resolve_cell_selector(elem, cols, rows)
+                return []
+            return resolve_cell_selector(sub_val, cols, rows)
+        return []
+
+    if head == "preset":
+        preset = selector_dict.get("preset")
+        return resolve_named_cells(preset, cols, rows) if isinstance(preset, str) else []
+
+    return resolve_cell_selector(selector_dict, cols, rows)
+
+
+def _collect_all_condition_cells(cond: dict, cols: int, rows: int) -> list[tuple[int, int]]:
+    check = cond.get("check", "")
+    if check == "group":
+        collected: list[tuple[int, int]] = []
+        for item in cond.get("items", []) or []:
+            if isinstance(item, dict):
+                collected.extend(_collect_all_condition_cells(item, cols, rows))
+        return list(dict.fromkeys(collected))
+    if check == "no_revisit":
+        spec = cond.get("except_cells") if "except_cells" in cond else cond.get("except")
+        return resolve_cell_selector(spec, cols, rows)
+    return _resolve_condition_cells_raw(cond, cols, rows)
+
+
+def _resolve_condition_subpath(
+    cond: dict,
+    sub_rel: tuple,
+    cols: int,
+    rows: int,
+) -> list[tuple[int, int]]:
+    if cond.get("check") == "group":
+        if len(sub_rel) >= 2 and sub_rel[0] == "items" and isinstance(sub_rel[1], int):
+            items = cond.get("items", []) or []
+            idx = sub_rel[1]
+            if 0 <= idx < len(items) and isinstance(items[idx], dict):
+                return _resolve_condition_subpath(items[idx], sub_rel[2:], cols, rows)
+        return _collect_all_condition_cells(cond, cols, rows)
+
+    if sub_rel and sub_rel[0] == "cells" and isinstance(cond.get("cells"), dict):
+        return _resolve_selector_subpath(cond["cells"], sub_rel[1:], cols, rows)
+
+    if sub_rel and sub_rel[0] == "except_cells" and isinstance(cond.get("except_cells"), dict):
+        return _resolve_selector_subpath(cond["except_cells"], sub_rel[1:], cols, rows)
+
+    return _collect_all_condition_cells(cond, cols, rows)
+
+
+def resolve_highlighted_cells_for_path(
+    level_data: dict,
+    level_idx: int,
+    selected_path: tuple,
+) -> list[tuple[int, int]]:
+    """Return grid cells corresponding to the node currently selected in the object tree."""
+    if not isinstance(level_data, dict) or not selected_path:
+        return []
+    if selected_path[0] != level_idx or len(selected_path) < 2:
+        return []
+
+    cols, rows = parse_grid_dims(level_data.get("grid"), (DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS))
+    cols = max(1, cols)
+    rows = max(1, rows)
+    rel = selected_path[1:]
+    top = rel[0]
+
+    if top == "start":
+        raw_start = level_data.get("start")
+        return [to_coord(raw_start)] if is_coord(raw_start) else []
+
+    if top in ("walls", "poison"):
+        items = level_data.get(top, [])
+        if not isinstance(items, list):
+            return []
+        if len(rel) == 1:
+            return list(dict.fromkeys(b.pos for b in BarrierParser.parse_list(items)))
+        if isinstance(rel[1], int) and 0 <= rel[1] < len(items):
+            item = items[rel[1]]
+            if (
+                isinstance(item, dict)
+                and len(rel) >= 3
+                and rel[2] == "cells"
+                and isinstance(item.get("cells"), dict)
+            ):
+                return _resolve_selector_subpath(item["cells"], rel[3:], cols, rows)
+            return list(dict.fromkeys(b.pos for b in BarrierParser.parse_list([item])))
+        return []
+
+    if top == "movable":
+        items = level_data.get("movable", [])
+        if not isinstance(items, list):
+            return []
+        if len(rel) == 1:
+            all_cells: list[tuple[int, int]] = []
+            for item in items:
+                if isinstance(item, dict):
+                    all_cells.extend(extract_target_cells(item, grid_cols=cols, grid_rows=rows))
+            return list(dict.fromkeys(all_cells))
+        if isinstance(rel[1], int) and 0 <= rel[1] < len(items):
+            item = items[rel[1]]
+            if not isinstance(item, dict):
+                return []
+            if len(rel) >= 3 and rel[2] == "cells" and isinstance(item.get("cells"), dict):
+                return _resolve_selector_subpath(item["cells"], rel[3:], cols, rows)
+            return extract_target_cells(item, grid_cols=cols, grid_rows=rows)
+        return []
+
+    if top == "conditions":
+        conds = level_data.get("conditions", [])
+        if not isinstance(conds, list):
+            return []
+        if len(rel) == 1:
+            all_cond_cells: list[tuple[int, int]] = []
+            for cond in conds:
+                if isinstance(cond, dict):
+                    all_cond_cells.extend(_collect_all_condition_cells(cond, cols, rows))
+            return list(dict.fromkeys(all_cond_cells))
+        if isinstance(rel[1], int) and 0 <= rel[1] < len(conds) and isinstance(conds[rel[1]], dict):
+            return _resolve_condition_subpath(conds[rel[1]], rel[2:], cols, rows)
+        return []
+
+    return []

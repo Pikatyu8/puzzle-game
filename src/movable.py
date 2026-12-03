@@ -4,6 +4,13 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from .barriers import is_path_clear
+
+
+def _is_clear_for_box(clear_func, pos, next_pos, barriers_data) -> bool:
+    """Invoke path check with for_box=True when using the built-in barrier API."""
+    if clear_func is is_path_clear:
+        return is_path_clear(pos, next_pos, barriers_data, for_box=True)
+    return clear_func(pos, next_pos, barriers_data)
 from .geometry import (
     direction_delta,
     extract_target_cells,
@@ -301,12 +308,12 @@ class MovableManager:
                 result.blocked_by_box = True
                 return result
 
-            if not is_path_clear_func(pos, new_pos, walls_data):
+            if not _is_clear_for_box(is_path_clear_func, pos, new_pos, walls_data):
                 result.blocked_by_wall = True
                 result.blocked_by_box = True
                 return result
 
-            if not is_path_clear_func(pos, new_pos, poison_data):
+            if not _is_clear_for_box(is_path_clear_func, pos, new_pos, poison_data):
                 result.blocked_by_box = True
                 return result
 
@@ -383,10 +390,10 @@ class MovableManager:
             if not in_bounds(next_pos, cols, rows):
                 return MoveResult(out_of_bounds=True, blocked_by_box=True, target_pos=start_pos)
 
-            if not is_path_clear_func(pos, next_pos, walls_data):
+            if not _is_clear_for_box(is_path_clear_func, pos, next_pos, walls_data):
                 return MoveResult(blocked_by_wall=True, blocked_by_box=True, target_pos=start_pos)
 
-            if not is_path_clear_func(pos, next_pos, poison_data):
+            if not _is_clear_for_box(is_path_clear_func, pos, next_pos, poison_data):
                 return MoveResult(blocked_by_box=True, target_pos=start_pos)
 
             next_obj = self.get_at(next_pos)

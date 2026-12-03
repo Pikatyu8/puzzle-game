@@ -23,6 +23,7 @@ from .layout_sync import (
     apply_ascii_lines_to_level,
     clear_cell_entities,
     inspect_level_data,
+    resolve_highlighted_cells_for_path,
     set_cell_symbol,
 )
 from .level_loader import calculate_target_pos, process_level_data
@@ -148,7 +149,6 @@ class TreePopupWindow:
         if not self.is_alive():
             return False
 
-        # Verify root_path still resolves cleanly
         parent_val = (
             self.editor.data
             if len(self.root_path) == 0
@@ -198,7 +198,6 @@ class TreePopupWindow:
         if not self.is_alive() or not self.contains_path(target_path):
             return False
 
-        # Expand all ancestors from root_path down to target_path
         curr = self.root_path
         for part in target_path[len(self.root_path) :]:
             iid_curr = self.path_to_iid.get(curr)
@@ -305,10 +304,8 @@ class VisualLevelEditor:
         self.path_to_iid: dict[tuple, str] = {}
         self.selected_path: tuple = (0,)
 
-        # Detached tree popups
         self.popups: list[TreePopupWindow] = []
 
-        # Left-panel view mode ("tree" or "layout")
         self.left_mode: str = "tree"
         self.selected_cell: tuple[int, int] | None = None
         self.layout_snapshot: LayoutSnapshot | None = None
@@ -316,7 +313,6 @@ class VisualLevelEditor:
         self._suppress_ascii_sync: bool = False
         self._ascii_after_id: str | None = None
 
-        # Layout widgets
         self.left_host: tk.Frame | None = None
         self.tree_panel: tk.Frame | None = None
         self.layout_panel: tk.Frame | None = None
@@ -324,7 +320,6 @@ class VisualLevelEditor:
         self.layout_text: tk.Text | None = None
         self.layout_grid_meta: dict[str, Any] = {}
 
-        # Live Fast Preview state
         self.preview_win: tk.Toplevel | None = None
         self.preview_canvas: tk.Canvas | None = None
         self.preview_hints_btn: tk.Button | None = None
@@ -440,7 +435,6 @@ class VisualLevelEditor:
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         paned.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
 
-        # Left host swaps cleanly between Tree View and Layout View
         self.left_host = tk.Frame(paned, bg=self.BG_DARK)
         paned.add(self.left_host, weight=58)
 
@@ -449,7 +443,6 @@ class VisualLevelEditor:
         if self.tree_panel is not None:
             self.tree_panel.pack(fill=tk.BOTH, expand=True)
 
-        # Right panel: Inspector (Cell Inspector or Value Editor) + Field Documentation
         right_frame = tk.Frame(paned, bg=self.BG_PANEL)
         paned.add(right_frame, weight=42)
 
@@ -476,7 +469,6 @@ class VisualLevelEditor:
         )
         self.path_label.pack(fill=tk.X, padx=8, pady=(4, 6))
 
-        # Cell Inspector box (shown when a cell is selected in Layout View)
         self.cell_box = tk.LabelFrame(
             right_frame,
             text="Selected Cell Fields",
@@ -581,7 +573,6 @@ class VisualLevelEditor:
         split = ttk.PanedWindow(frame, orient=tk.VERTICAL)
         split.pack(fill=tk.BOTH, expand=True)
 
-        # Top: Square button grid canvas
         grid_holder = tk.Frame(split, bg="#000000")
         split.add(grid_holder, weight=68)
 
@@ -602,7 +593,6 @@ class VisualLevelEditor:
         canvas.bind("<Button-2>", self._on_layout_canvas_right_click)
         self.layout_canvas = canvas
 
-        # Bottom: Synchronized ASCII rows editor
         ascii_holder = tk.Frame(split, bg=self.BG_PANEL)
         split.add(ascii_holder, weight=32)
 
@@ -693,7 +683,6 @@ class VisualLevelEditor:
         if self.left_mode != "tree":
             self._set_left_mode("tree")
 
-        # Expand all ancestor paths in main tree
         curr: tuple = ()
         for part in target_path:
             curr = curr + (part,)
@@ -703,7 +692,6 @@ class VisualLevelEditor:
 
         self.select_path(target_path)
 
-        # Also sync any open popups that contain target_path
         for popup in self.popups:
             if popup.is_alive() and popup.contains_path(target_path):
                 popup.select_and_reveal(target_path)
@@ -721,10 +709,9 @@ class VisualLevelEditor:
         prev_lvl = self._get_active_level_index()
         self.selected_path = path
         self._update_right_panel(path)
-        if self._get_active_level_index() != prev_lvl:
-            self._schedule_preview_update()
-            if self.left_mode == "layout":
-                self.refresh_layout_view(update_ascii=True)
+        self._schedule_preview_update()
+        if self._get_active_level_index() != prev_lvl and self.left_mode == "layout":
+            self.refresh_layout_view(update_ascii=True)
 
     # -------------------------------------------------------------------------
     # Tree rendering & shared popup sync
@@ -859,10 +846,9 @@ class VisualLevelEditor:
             self.tree.focus(iid)
             self.tree.see(iid)
         self._update_right_panel(path)
-        if self._get_active_level_index() != prev_lvl:
-            self._schedule_preview_update()
-            if self.left_mode == "layout":
-                self.refresh_layout_view(update_ascii=True)
+        self._schedule_preview_update()
+        if self._get_active_level_index() != prev_lvl and self.left_mode == "layout":
+            self.refresh_layout_view(update_ascii=True)
 
     # -------------------------------------------------------------------------
     # Layout Inspector rendering & interaction
@@ -937,7 +923,6 @@ class VisualLevelEditor:
         scroll_h = max(ch, origin_y * 2 + total_grid_h)
         canvas.configure(scrollregion=(0, 0, scroll_w, scroll_h))
 
-        # 1. Draw orange connection bars between orthogonally adjacent cells of the same connected group
         line_w = max(5, tile // 5)
         for positions in snap.group_cells.values():
             for gx, gy in positions:
@@ -950,7 +935,6 @@ class VisualLevelEditor:
                     cy2 = origin_y + (gy + 1) * step + tile // 2
                     canvas.create_line(cx1, cy1, cx1, cy2, fill="#ff8c00", width=line_w)
 
-        # 2. Draw uniform square tiles and centered symbols
         font_size = max(10, int(tile * 0.48))
         tile_font = ("Consolas", font_size, "bold")
         for gy in range(rows):
@@ -1036,7 +1020,6 @@ class VisualLevelEditor:
 
     def _build_cell_context_menu(self, pos: tuple[int, int]) -> tk.Menu:
         menu = tk.Menu(self.root, tearoff=0)
-        idx = self._get_active_level_index()
         snap = self.layout_snapshot
         entries = snap.cell_entries.get(pos, []) if snap else []
 
@@ -1064,7 +1047,6 @@ class VisualLevelEditor:
                     )
             menu.add_separator()
 
-        # Quick place / add actions
         place_menu = tk.Menu(menu, tearoff=0)
         place_items = [
             ("Start (S)", "S"),
@@ -1091,7 +1073,6 @@ class VisualLevelEditor:
             )
         menu.add_cascade(label="Add entity to cell (overlap '?')", menu=add_menu)
 
-        # Connected group submenu
         group_menu = tk.Menu(menu, tearoff=0)
         used_letters = set(snap.group_letters.values()) if snap else set()
         for existing_letter in sorted(used_letters):
@@ -1159,7 +1140,6 @@ class VisualLevelEditor:
         overrides = self._get_level_letter_overrides(idx)
         apply_ascii_lines_to_level(raw_level, lines, letter_overrides=overrides)
 
-        # Refresh tree, popups, grid canvas, and preview WITHOUT overwriting the user's text cursor
         expanded = self._collect_expanded_paths()
         self.tree.delete(*self.tree.get_children())
         self.iid_to_path.clear()
@@ -1177,7 +1157,6 @@ class VisualLevelEditor:
         if self.left_mode != "layout":
             return
 
-        # Show cell_box above editor_box
         self.cell_box.pack_forget()
         self.cell_box.pack(fill=tk.X, padx=8, pady=(0, 8), before=self.editor_box)
 
@@ -1235,7 +1214,6 @@ class VisualLevelEditor:
                     padx=6,
                 ).pack(side=tk.LEFT, padx=2)
 
-        # Quick place row
         qrow = tk.Frame(self.cell_box, bg=self.BG_PANEL)
         qrow.pack(fill=tk.X, pady=(6, 0))
         tk.Label(qrow, text="Set:", bg=self.BG_PANEL, fg=self.FG_MUTED, font=("Segoe UI", 8)).pack(
@@ -1272,6 +1250,7 @@ class VisualLevelEditor:
     def _inspect_path_in_place(self, path: tuple) -> None:
         self.selected_path = path
         self._update_right_panel(path)
+        self._schedule_preview_update()
 
     # -------------------------------------------------------------------------
     # Right panel: auto-saving inline editor & documentation
@@ -1286,8 +1265,9 @@ class VisualLevelEditor:
             prev_lvl = self._get_active_level_index()
             self.selected_path = path
             self._update_right_panel(path)
-            if self._get_active_level_index() != prev_lvl:
-                self._schedule_preview_update()
+            self._schedule_preview_update()
+            if self._get_active_level_index() != prev_lvl and self.left_mode == "layout":
+                self.refresh_layout_view(update_ascii=True)
 
     def format_path_breadcrumb(self, path: tuple) -> str:
         if not path:
@@ -1722,6 +1702,7 @@ class VisualLevelEditor:
             return
         self.selected_path = path
         self._update_right_panel(path)
+        self._schedule_preview_update()
 
         menu = self.build_context_menu(path, in_popup=None)
         try:
@@ -2157,6 +2138,12 @@ class VisualLevelEditor:
             level_requirements, global_requirements = get_condition_requirements(processed, cols, rows)
             condition_cells = get_condition_cells(processed, cols, rows)
 
+            highlighted_cells = [
+                c
+                for c in resolve_highlighted_cells_for_path(raw_level, idx, self.selected_path)
+                if in_bounds(c, cols, rows)
+            ]
+
             panel_width = (
                 min(SIDE_PANEL_WIDTH, max(160, int(canvas_w * 0.28)))
                 if global_requirements
@@ -2187,6 +2174,7 @@ class VisualLevelEditor:
                 show_requirements=self.preview_hints_enabled,
                 level_requirements=level_requirements,
                 global_requirements=global_requirements,
+                highlight_cells=highlighted_cells,
                 show_dev_coords=False,
                 editor_mode=False,
                 panel_width=panel_width,
