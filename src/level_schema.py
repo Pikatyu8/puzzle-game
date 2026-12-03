@@ -45,11 +45,11 @@ MATCH_MODES = ("all", "any")
 STEP_RULES = ("require", "avoid")
 
 SEQUENCE_MODE_SYMBOLS = {
-    "contains": "∋",
-    "exact": "≡",
-    "starts_with": "⇒",
-    "ends_with": "⇐",
-    "not_contains": "∌",
+    "contains": "",
+    "exact": "= ",
+    "starts_with": "start ",
+    "ends_with": "end ",
+    "not_contains": "no ",
 }
 SEQUENCE_MODES = tuple(SEQUENCE_MODE_SYMBOLS.keys())
 

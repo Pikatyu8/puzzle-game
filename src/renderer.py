@@ -634,7 +634,7 @@ def render_level_to_surface(
     target_surface.fill(COLOR_BG)
     game_surface.fill(COLOR_BG)
 
-    is_preview = show_requirements and bool(level_requirements or global_requirements)
+    is_preview = show_requirements and bool(level_requirements)
 
     draw_condition_hints(game_surface, condition_cells, layout.cell_size)
     draw_target_cell(game_surface, target_grid_pos, layout.cell_size)
@@ -663,7 +663,7 @@ def render_level_to_surface(
 
     target_surface.blit(game_surface, (layout.offset_x, layout.offset_y))
 
-    if show_requirements and global_requirements and panel_width > 0:
+    if global_requirements and panel_width > 0:
         req_font = get_font(max(11, layout.cell_size // 4), bold=True)
         draw_global_requirements(
             target_surface,
