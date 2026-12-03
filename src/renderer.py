@@ -363,7 +363,8 @@ def draw_movable_objects(surface: pygame.Surface, manager, cell_size: int, dim: 
         rect = pygame.Rect(px - half, py - half, size, size)
         pygame.draw.rect(surface, c_movable, rect)
 
-        border_width = 4 if (obj and not obj.can_be_pushed_by) else 2
+        thick_border = max(2, min(max(2, half - 1), max(6, size // 5)))
+        border_width = thick_border if (obj and not obj.can_be_pushed_by) else 2
         pygame.draw.rect(surface, c_border, rect, border_width)
 
         if obj:
