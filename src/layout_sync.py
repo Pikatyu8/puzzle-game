@@ -7,6 +7,7 @@ from .barriers import BarrierParser
 from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS
 from .geometry import (
     ALL_SIDES,
+    extract_cell_coord,
     extract_target_cells,
     generate_rect_cells,
     is_coord,
@@ -17,7 +18,11 @@ from .geometry import (
     resolve_named_cells,
     to_coord,
 )
-from .level_schema import create_empty_condition, create_empty_movable
+from .level_schema import (
+    create_empty_barrier_cell_item,
+    create_empty_condition,
+    create_empty_movable,
+)
 
 # Uppercase letters excluding reserved markers S (start), X (end_at), V (visit), C (other conditions)
 GROUP_LETTERS = "ABDEFGHIJKLMNOPQRTUWYZabdefghijklmnopqrtuwyz"
@@ -100,7 +105,7 @@ def _inspect_condition(
 
     if check == "end_at":
         sym = "X"
-        props = ("check", "cells")
+        props: tuple[str, ...] = ("check", "cells")
     elif check == "visit":
         raw_count = cond.get("count")
         raw_min = cond.get("min")
@@ -139,7 +144,7 @@ def _inspect_condition(
 
 
 def _short_path_name(path: tuple) -> str:
-    parts = []
+    parts: list[str] = []
     for p in path[1:]:
         if isinstance(p, int):
             if parts:
@@ -167,10 +172,9 @@ def inspect_level_data(
     used_letters: set[str] = set()
 
     if letter_overrides:
-        for idx, letter in letter_overrides.items():
+        for letter in letter_overrides.values():
             used_letters.add(letter)
 
-    # 1. Start position
     raw_start = level_data.get("start")
     if is_coord(raw_start):
         s_pos = to_coord(raw_start)
@@ -185,7 +189,6 @@ def inspect_level_data(
             )
         )
 
-    # 2. Walls & Poison
     for field_name, sym in (("walls", "#"), ("poison", "!")):
         items = level_data.get(field_name, [])
         if not isinstance(items, list):
@@ -209,7 +212,6 @@ def inspect_level_data(
                     )
                 )
 
-    # 3. Movable objects
     movables = level_data.get("movable", [])
     if isinstance(movables, list):
         for idx, item in enumerate(movables):
@@ -259,14 +261,12 @@ def inspect_level_data(
                     )
                 )
 
-    # 4. Conditions
     conditions = level_data.get("conditions", [])
     if isinstance(conditions, list):
         for idx, cond in enumerate(conditions):
             if isinstance(cond, dict):
                 _inspect_condition(cond, (level_idx, "conditions", idx), cols, rows, cell_entries)
 
-    # Build display symbols and ASCII rows
     cell_symbol: dict[tuple[int, int], str] = {}
     lines: list[str] = []
     for y in range(rows):
@@ -328,13 +328,12 @@ def _remove_pos_from_cells_container(item: dict, pos: tuple[int, int], cols: int
         ind = cells_val.get("individual_cells")
         if isinstance(ind, list):
             cells_val["individual_cells"] = [
-                c for c in ind if not (is_coord(c) and to_coord(c) == pos)
+                c for c in ind if extract_cell_coord(c) != pos
             ]
         if pos in resolve_cell_selector(cells_val, cols, rows):
             _add_crop_pos(cells_val, pos)
         return
 
-    # Legacy item conversion: materialize remaining cells into structured 'cells'
     remaining = [
         [c[0], c[1]]
         for c in extract_target_cells(item, include_cells_list=True, grid_cols=cols, grid_rows=rows)
@@ -351,26 +350,27 @@ def _remove_pos_from_cells_container(item: dict, pos: tuple[int, int], cols: int
     item["cells"] = {"individual_cells": remaining}
 
 
-def _add_pos_to_cells_dict(item: dict, pos: tuple[int, int]) -> None:
+def _add_pos_to_cells_dict(item: dict, pos: tuple[int, int], as_barrier_cell: bool = False) -> None:
     """Ensure pos is included in an entity's structured 'cells' selector."""
     coord = [pos[0], pos[1]]
     cells_val = item.get("cells")
     if not isinstance(cells_val, dict):
         existing = extract_target_cells(item) if isinstance(item, dict) else []
-        cells_val = {"individual_cells": [[c[0], c[1]] for c in existing]}
+        initial_cells: list[Any] = [[c[0], c[1]] for c in existing]
+        cells_val = {"individual_cells": initial_cells}
         for legacy_key in ("cell", "range", "ranges"):
             item.pop(legacy_key, None)
         item["cells"] = cells_val
 
-    ind = cells_val.setdefault("individual_cells", [])
-    if not any(is_coord(c) and to_coord(c) == pos for c in ind):
-        ind.append(coord)
+    ind: list[Any] = cells_val.setdefault("individual_cells", [])
+    if not any(extract_cell_coord(c) == pos for c in ind):
+        new_entry: Any = create_empty_barrier_cell_item(pos) if as_barrier_cell else coord
+        ind.append(new_entry)
 
-    # Remove pos from crop if it was previously cropped out
     crop = cells_val.get("crop")
     if isinstance(crop, dict) and isinstance(crop.get("individual_cells"), list):
         crop["individual_cells"] = [
-            c for c in crop["individual_cells"] if not (is_coord(c) and to_coord(c) == pos)
+            c for c in crop["individual_cells"] if extract_cell_coord(c) != pos
         ]
 
 
@@ -390,9 +390,7 @@ def _remove_entry_at_pos(level_data: dict, entry: CellEntityRef, pos: tuple[int,
             helper_wrapper = {"cells": exc_val}
             _remove_pos_from_cells_container(helper_wrapper, pos, cols, rows)
         elif isinstance(exc_val, list):
-            entry.item_ref[key] = [
-                c for c in exc_val if not (is_coord(c) and to_coord(c) == pos)
-            ]
+            entry.item_ref[key] = [c for c in exc_val if extract_cell_coord(c) != pos]
         return
 
     _remove_pos_from_cells_container(entry.item_ref, pos, cols, rows)
@@ -441,13 +439,32 @@ def _prune_condition_list(conds: list, cols: int, rows: int) -> list:
     return kept
 
 
+def _has_local_barrier_overrides(item: dict) -> bool:
+    cells_val = item.get("cells")
+    if not isinstance(cells_val, dict):
+        return False
+    for entry in cells_val.get("individual_cells", []) or []:
+        if isinstance(entry, dict) and not parse_bool(entry.get("use_global_fill", True), default=True):
+            return True
+    for area_key in ("area", "areas"):
+        raw_area = cells_val.get(area_key)
+        if raw_area is not None:
+            entries = raw_area if isinstance(raw_area, list) else [raw_area]
+            for a_entry in entries:
+                if isinstance(a_entry, dict) and not parse_bool(a_entry.get("use_global_fill", True), default=True):
+                    return True
+    return False
+
+
 def _is_simple_barrier(item: dict) -> bool:
     return (
         isinstance(item, dict)
         and isinstance(item.get("cells"), dict)
+        and not _has_local_barrier_overrides(item)
         and item.get("fill_mode", item.get("mode", "fill")) == "fill"
         and set(parse_sides(item.get("sides", "all"))) == set(ALL_SIDES)
-        and BarrierParser.normalize_barrier_type(item.get("blocks", item.get("type", "both"))) == "both"
+        and BarrierParser.normalize_barrier_type(item.get("blocks", item.get("block", item.get("type", "both"))))
+        == "both"
         and BarrierParser.normalize_barrier_type(
             item.get("box_blocks", item.get("box_type", "both")), allow_none=True
         )
@@ -480,9 +497,10 @@ def _place_symbol_at_pos(
                 "mode": "fill",
                 "sides": ["up", "down", "left", "right"],
                 "blocks": "both",
+                "box_blocks": "both",
             }
             items.append(target)
-        _add_pos_to_cells_dict(target, pos)
+        _add_pos_to_cells_dict(target, pos, as_barrier_cell=True)
         return
 
     if sym == "$":
@@ -690,7 +708,6 @@ def apply_ascii_lines_to_level(
         if new_sym == old_sym:
             continue
 
-        # Preserve overlapping cells while '?' stays unchanged; clear if edited away
         if new_sym == "?" and old_sym == "?":
             continue
 
@@ -725,10 +742,16 @@ def _resolve_selector_subpath(
         if isinstance(ind, list):
             if len(sub_rel) >= 2 and isinstance(sub_rel[1], int):
                 idx = sub_rel[1]
-                if 0 <= idx < len(ind) and is_coord(ind[idx]):
-                    return [to_coord(ind[idx])]
+                if 0 <= idx < len(ind):
+                    coord = extract_cell_coord(ind[idx])
+                    return [coord] if coord is not None else []
                 return []
-            return [to_coord(c) for c in ind if is_coord(c)]
+            result: list[tuple[int, int]] = []
+            for entry in ind:
+                coord = extract_cell_coord(entry)
+                if coord is not None:
+                    result.append(coord)
+            return result
         return []
 
     if head in ("area", "areas", "crop", "crops"):

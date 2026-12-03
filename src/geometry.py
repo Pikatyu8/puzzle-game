@@ -318,6 +318,15 @@ def extract_area_rects(area_spec) -> list[tuple[tuple[int, int], tuple[int, int]
     return rects
 
 
+def extract_cell_coord(entry) -> tuple[int, int] | None:
+    """Extract (x, y) from either a coordinate [x, y] or a barrier cell dict {'cell': [x, y], ...}."""
+    if is_coord(entry):
+        return to_coord(entry)
+    if isinstance(entry, dict) and is_coord(entry.get("cell")):
+        return to_coord(entry["cell"])
+    return None
+
+
 def resolve_cell_selector(spec, grid_cols: int = 0, grid_rows: int = 0) -> list[tuple[int, int]]:
     """
     Resolve either the structured 'cells' dict or legacy cell specifications.
@@ -353,11 +362,15 @@ def resolve_cell_selector(spec, grid_cols: int = 0, grid_rows: int = 0) -> list[
         if "x" in spec and "y" in spec:
             return [to_coord(spec)] if is_coord(spec) else []
 
+        if "cell" in spec and is_coord(spec["cell"]):
+            return [to_coord(spec["cell"])]
+
         cells: list[tuple[int, int]] = []
 
         for c in spec.get("individual_cells", []) or []:
-            if is_coord(c):
-                cells.append(to_coord(c))
+            coord = extract_cell_coord(c)
+            if coord is not None:
+                cells.append(coord)
 
         for area_key in ("area", "areas"):
             if area_key in spec and spec[area_key] is not None:

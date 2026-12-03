@@ -1,6 +1,6 @@
 """Barrier parsing (walls and poison) and grid traversal checks."""
 
-from typing import NamedTuple
+from typing import NamedTuple, Sequence
 
 from .geometry import (
     ALL_SIDES,
@@ -10,8 +10,10 @@ from .geometry import (
     generate_rect_cells,
     get_step_direction,
     in_bounds,
+    extract_cell_coord,
     is_coord,
     opposite_side,
+    parse_bool,
     parse_sides,
     resolve_cell_selector,
     resolve_named_cells,
@@ -102,53 +104,127 @@ class BarrierParser:
         return except_set
 
     @classmethod
+    def _resolve_local_rules(
+        cls,
+        entry: dict,
+        global_sides: Sequence[str],
+        global_b_type: str,
+        global_box_type: str,
+    ) -> tuple[Sequence[str], str, str]:
+        """Resolve local sides/blocks/box_blocks when use_global_fill is False."""
+        use_global = parse_bool(entry.get("use_global_fill", True), default=True)
+        if use_global:
+            return (global_sides, global_b_type, global_box_type)
+
+        local_sides = (
+            parse_sides(entry["sides"], default_all=False)
+            if "sides" in entry
+            else global_sides
+        )
+        raw_b = entry.get("blocks", entry.get("block", entry.get("type")))
+        local_b_type = (
+            cls.normalize_barrier_type(raw_b, default_type=global_b_type, allow_none=False)
+            if raw_b is not None
+            else global_b_type
+        )
+        raw_box = entry.get("box_blocks", entry.get("box_type"))
+        local_box_type = (
+            cls.normalize_barrier_type(raw_box, default_type=global_box_type, allow_none=True)
+            if raw_box is not None
+            else global_box_type
+        )
+        return (local_sides, local_b_type, local_box_type)
+
+    @classmethod
     def _parse_structured_cells(
         cls,
         cells_dict: dict,
         mode: str,
-        sides: list[str],
+        sides: Sequence[str],
         b_type: str,
         box_type: str,
         except_set: set[tuple[tuple[int, int], str]],
     ) -> list[Barrier]:
-        """Parse the self-explanatory {'individual_cells', 'area', 'crop', 'preset'} cells dict."""
-        barriers: list[Barrier] = []
+        """Parse {'individual_cells', 'area', 'crop', 'preset'} with per-cell/area use_global_fill."""
+        edge_map: dict[tuple[tuple[int, int], str], Barrier] = {}
 
         crop_cells: set[tuple[int, int]] = set()
         for crop_key in ("crop", "crops"):
             if crop_key in cells_dict and cells_dict[crop_key] is not None:
                 crop_cells.update(resolve_cell_selector(cells_dict[crop_key]))
 
-        if mode == "perimeter":
-            for c in cells_dict.get("individual_cells", []) or []:
-                if is_coord(c):
-                    cell = to_coord(c)
-                    if cell not in crop_cells:
-                        for side in sides:
-                            if (cell, side) not in except_set:
-                                barriers.append(Barrier(cell, side, b_type, box_type))
+        # 1. Named presets (global rules)
+        preset = cells_dict.get("preset")
+        if isinstance(preset, str) and preset:
+            for cell in resolve_named_cells(preset, 0, 0):
+                if cell not in crop_cells:
+                    for side in sides:
+                        if (cell, side) not in except_set:
+                            edge_map[(cell, side)] = Barrier(cell, side, b_type, box_type)
 
-            for area_key in ("area", "areas"):
-                if area_key in cells_dict and cells_dict[area_key] is not None:
-                    for start, end in extract_area_rects(cells_dict[area_key]):
-                        for coords, side in generate_perimeter_edges(start, end, sides):
-                            if coords not in crop_cells and (coords, side) not in except_set:
-                                barriers.append(Barrier(coords, side, b_type, box_type))
+        # 2. Areas (each area may follow global rules or override via use_global_fill=False)
+        for area_key in ("area", "areas"):
+            raw_area = cells_dict.get(area_key)
+            if raw_area is None:
+                continue
+            area_entries = raw_area if isinstance(raw_area, list) else [raw_area]
+            for area_entry in area_entries:
+                if isinstance(area_entry, dict):
+                    f_val, t_val = area_entry.get("from"), area_entry.get("to")
+                    if not (is_coord(f_val) and is_coord(t_val)):
+                        continue
+                    start, end = to_coord(f_val), to_coord(t_val)
+                    a_sides, a_b_type, a_box_type = cls._resolve_local_rules(
+                        area_entry, sides, b_type, box_type
+                    )
+                elif (
+                    isinstance(area_entry, (list, tuple))
+                    and len(area_entry) == 2
+                    and is_coord(area_entry[0])
+                    and is_coord(area_entry[1])
+                ):
+                    start, end = to_coord(area_entry[0]), to_coord(area_entry[1])
+                    a_sides, a_b_type, a_box_type = sides, b_type, box_type
+                else:
+                    continue
 
-            preset = cells_dict.get("preset")
-            if isinstance(preset, str) and preset:
-                for cell in resolve_named_cells(preset, 0, 0):
-                    if cell not in crop_cells:
-                        for side in sides:
-                            if (cell, side) not in except_set:
-                                barriers.append(Barrier(cell, side, b_type, box_type))
-        else:
-            for cell in resolve_cell_selector(cells_dict):
-                for side in sides:
-                    if (cell, side) not in except_set:
-                        barriers.append(Barrier(cell, side, b_type, box_type))
+                if mode == "perimeter":
+                    for coords, side in generate_perimeter_edges(start, end, a_sides):
+                        if coords not in crop_cells and (coords, side) not in except_set:
+                            edge_map[(coords, side)] = Barrier(coords, side, a_b_type, a_box_type)
+                else:
+                    for cell in generate_rect_cells(start, end):
+                        if cell not in crop_cells:
+                            for side in a_sides:
+                                if (cell, side) not in except_set:
+                                    edge_map[(cell, side)] = Barrier(cell, side, a_b_type, a_box_type)
 
-        return barriers
+        # 3. Individual cells (global-following first, then local overrides taking precedence)
+        global_ind: list[tuple[int, int]] = []
+        local_ind: list[tuple[tuple[int, int], Sequence[str], str, str]] = []
+        for entry in cells_dict.get("individual_cells", []) or []:
+            cell = extract_cell_coord(entry)
+            if cell is None or cell in crop_cells:
+                continue
+            if isinstance(entry, dict) and not parse_bool(entry.get("use_global_fill", True), default=True):
+                l_sides, l_b, l_box = cls._resolve_local_rules(entry, sides, b_type, box_type)
+                local_ind.append((cell, l_sides, l_b, l_box))
+            else:
+                global_ind.append(cell)
+
+        for cell in global_ind:
+            for side in sides:
+                if (cell, side) not in except_set:
+                    edge_map[(cell, side)] = Barrier(cell, side, b_type, box_type)
+
+        for cell, l_sides, l_b, l_box in local_ind:
+            for s in ALL_SIDES:
+                edge_map.pop((cell, s), None)
+            for side in l_sides:
+                if (cell, side) not in except_set:
+                    edge_map[(cell, side)] = Barrier(cell, side, l_b, l_box)
+
+        return list(edge_map.values())
 
     @classmethod
     def parse_item(cls, item: dict, default_type: str = "both") -> list[Barrier]:
@@ -157,12 +233,12 @@ class BarrierParser:
             return []
 
         barriers: list[Barrier] = []
-        raw_type = item.get("blocks", item.get("type", default_type))
+        raw_type = item.get("blocks", item.get("block", item.get("type", default_type)))
         b_type = cls.normalize_barrier_type(raw_type, default_type=default_type, allow_none=False)
         raw_box_type = item.get("box_blocks", item.get("box_type", "both"))
         box_type = cls.normalize_barrier_type(raw_box_type, default_type="both", allow_none=True)
         mode = item.get("fill_mode", item.get("mode", "fill")) or "fill"
-        sides = parse_sides(item.get("sides", "all"))
+        sides = parse_sides(item["sides"], default_all=False) if "sides" in item else list(ALL_SIDES)
         except_set = cls._collect_except_edges(item.get("except", []) or [], b_type)
 
         if "cells" in item and isinstance(item["cells"], dict):

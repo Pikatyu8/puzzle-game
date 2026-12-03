@@ -1,10 +1,10 @@
 """Single source of truth for level JSON schema, empty templates, and editor documentation."""
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
-from .geometry import ALL_SIDES, NAMED_CELL_PRESETS
+from .geometry import ALL_SIDES, parse_bool
 
 LEVEL_TYPES = ("condition", "sequence")
 
@@ -96,6 +96,23 @@ def create_empty_cells_selector() -> dict:
     }
 
 
+def create_empty_barrier_cells_selector() -> dict:
+    """Create a blank cells selector for walls/poison with per-area use_global_fill."""
+    return {
+        "individual_cells": [],
+        "area": {"from": [None, None], "to": [None, None], "use_global_fill": True},
+        "crop": {"from": [None, None], "to": [None, None]},
+    }
+
+
+def create_empty_barrier_cell_item(pos: tuple[int, int] = (0, 0)) -> dict:
+    """Create a barrier individual_cells entry inheriting global rules by default."""
+    return {
+        "cell": [pos[0], pos[1]],
+        "use_global_fill": True,
+    }
+
+
 def create_empty_condition(check_type: str = "") -> dict:
     """Create an empty condition object pre-populated for the given check type."""
     if check_type == "visit":
@@ -169,7 +186,7 @@ def create_empty_condition(check_type: str = "") -> dict:
 def create_empty_barrier() -> dict:
     """Create an empty wall or poison barrier object."""
     return {
-        "cells": create_empty_cells_selector(),
+        "cells": create_empty_barrier_cells_selector(),
         "mode": "fill",
         "sides": ["up", "down", "left", "right"],
         "blocks": "both",
@@ -262,8 +279,8 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     ),
     "grid": FieldSpec(
         name="grid",
-        value_type="dict",
-        description="Playfield grid size in cells. Defaults to 16x12 if omitted.",
+        value_type="grid_size",
+        description="Playfield grid size in cells (columns and rows). Defaults to 16x12 if omitted.",
         optional_children=("cols", "rows"),
         default_factory=lambda: {"cols": None, "rows": None},
     ),
@@ -284,6 +301,18 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         value_type="coord",
         description="Starting cell coordinate [x, y] where the player spawns (0-indexed from top-left).",
         default_factory=lambda: [0, 0],
+    ),
+    "cell": FieldSpec(
+        name="cell",
+        value_type="coord",
+        description="Grid coordinate [x, y] for this barrier cell entry.",
+        default_factory=lambda: [0, 0],
+    ),
+    "use_global_fill": FieldSpec(
+        name="use_global_fill",
+        value_type="bool",
+        description="If true, uses global sides, blocks, and box_blocks from the parent barrier. Set to false to configure local values (switching back to true deletes local overrides).",
+        default_factory=lambda: True,
     ),
     "ans": FieldSpec(
         name="ans",
@@ -328,7 +357,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         value_type="cells",
         description=(
             "Target cells selector. Combines individual_cells + area + preset and removes crop.\n"
-            "  - individual_cells: explicit list of [x, y] points.\n"
+            "  - individual_cells: explicit list of [x, y] points (or cell rule objects on barriers).\n"
             "  - area: inclusive rectangle {from: [x1, y1], to: [x2, y2]} (or list of areas).\n"
             "  - crop: rectangle {from: [x1, y1], to: [x2, y2]} (or selector) subtracted from the selection.\n"
             "  - preset: named shortcut ('corners', 'edges', 'center')."
@@ -352,12 +381,12 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     "individual_cells": FieldSpec(
         name="individual_cells",
         value_type="list",
-        description="List of individual [x, y] cell coordinates (e.g., [[0, 0], [1, 1]]). Order is preserved for 'order' conditions.",
+        description="List of individual [x, y] cell coordinates (or {cell, use_global_fill} objects inside barriers). Order is preserved for 'order' conditions.",
         default_factory=list,
     ),
     "area": FieldSpec(
         name="area",
-        value_type="dict",
+        value_type="rect",
         description="Inclusive rectangular region defined by 'from' and 'to' corners. Can also be a list of {from, to} rectangles.",
         optional_children=("from", "to"),
         default_factory=lambda: {"from": [None, None], "to": [None, None]},
@@ -370,7 +399,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     ),
     "crop": FieldSpec(
         name="crop",
-        value_type="dict",
+        value_type="rect",
         description="Rectangular region (or list/nested selector) subtracted from the cells selected by individual_cells/area/preset.",
         optional_children=("from", "to", "individual_cells", "area"),
         default_factory=lambda: {"from": [None, None], "to": [None, None]},
@@ -470,7 +499,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     ),
     "step_range": FieldSpec(
         name="step_range",
-        value_type="dict",
+        value_type="int_range",
         description="Inclusive range of step indices ({from: start, to: end} or [start, end]).",
         optional_children=("from", "to"),
         default_factory=lambda: {"from": 1, "to": 5},
@@ -549,7 +578,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     "poison": FieldSpec(
         name="poison",
         value_type="list",
-        description="List of lethal poison barriers that kill the player if crossed (and block boxes).",
+        description="List of lethal poison barriers that kill the player if crossed (and optionally block boxes).",
         default_factory=list,
     ),
     "barrier_item": FieldSpec(
@@ -639,13 +668,13 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     "can_push_others": FieldSpec(
         name="can_push_others",
         value_type="bool",
-        description="If true, this box can push other standalone boxes in front of it.",
+        description="If true, this box can push other boxes/groups in front of it.",
         default_factory=lambda: True,
     ),
     "can_be_pushed_by_box": FieldSpec(
         name="can_be_pushed_by_box",
         value_type="bool",
-        description="If true, another box can push this box (if false, only the player can push it directly).",
+        description="If true, another box or group can push this box (if false, only the player can push it directly).",
         default_factory=lambda: True,
     ),
     "can_grapple": FieldSpec(
@@ -674,7 +703,13 @@ FIELD_ALIASES = {
     "can_push": "can_push_others",
     "can_be_pushed_by": "can_be_pushed_by_box",
     "fill_mode": "mode",
+    "block": "blocks",
 }
+
+
+def is_barrier_tree_path(path: tuple) -> bool:
+    """Return True if path points inside a 'walls' or 'poison' barrier entry."""
+    return len(path) >= 2 and path[1] in ("walls", "poison")
 
 
 def get_value_at_path(root: Any, path: tuple) -> Any:
@@ -682,9 +717,12 @@ def get_value_at_path(root: Any, path: tuple) -> Any:
     curr = root
     for part in path:
         if isinstance(curr, list) and isinstance(part, int):
-            curr = curr[part]
+            if 0 <= part < len(curr):
+                curr = curr[part]
+            else:
+                return None
         elif isinstance(curr, dict) and isinstance(part, str):
-            curr = curr[part]
+            curr = curr.get(part)
         else:
             return None
     return curr
@@ -696,8 +734,33 @@ def set_value_at_path(root: Any, path: tuple, value: Any) -> None:
         return
     parent = get_value_at_path(root, path[:-1])
     key = path[-1]
-    if isinstance(parent, (dict, list)):
+    if isinstance(parent, dict) and isinstance(key, str):
         parent[key] = value
+    elif isinstance(parent, list) and isinstance(key, int) and 0 <= key < len(parent):
+        parent[key] = value
+
+
+def _build_barrier_target_spec(
+    name: str,
+    val: Any,
+    value_type: str,
+    description: str,
+    base_children: tuple[str, ...],
+) -> FieldSpec:
+    use_global = True
+    if isinstance(val, dict):
+        use_global = parse_bool(val.get("use_global_fill", True), default=True)
+    children = (
+        base_children + ("use_global_fill",)
+        if use_global
+        else base_children + ("use_global_fill", "sides", "blocks", "box_blocks")
+    )
+    return FieldSpec(
+        name=name,
+        value_type=value_type,
+        description=description,
+        optional_children=children,
+    )
 
 
 def resolve_node_spec(root: Any, path: tuple) -> FieldSpec:
@@ -716,25 +779,44 @@ def resolve_node_spec(root: Any, path: tuple) -> FieldSpec:
     last = path[-1]
     parent_path = path[:-1]
     parent_val = get_value_at_path(root, parent_path)
+    curr_val = get_value_at_path(root, path)
+    in_barrier = is_barrier_tree_path(path)
 
-    # List elements inside known collections
     if isinstance(last, int):
         parent_key = parent_path[-1] if parent_path and isinstance(parent_path[-1], str) else ""
         if parent_key in ("conditions", "items"):
-            return _build_condition_item_spec(get_value_at_path(root, path))
+            return _build_condition_item_spec(curr_val)
         if parent_key in ("walls", "poison"):
             return FIELD_SPECS["barrier_item"]
         if parent_key == "movable":
             return FIELD_SPECS["movable_item"]
         if parent_key == "individual_cells":
+            if isinstance(curr_val, dict):
+                return _build_barrier_target_spec(
+                    name=f"[{last}]",
+                    val=curr_val,
+                    value_type="dict",
+                    description="Per-cell barrier rule. Toggle use_global_fill to false to customize sides, blocks, and box_blocks for this cell.",
+                    base_children=("cell",),
+                )
             return FieldSpec(
                 name=f"[{last}]",
                 value_type="coord",
                 description="Grid coordinate [x, y] (0-indexed).",
                 default_factory=lambda: [0, 0],
             )
-        if parent_key in ("area", "areas", "crop", "crops"):
+        if parent_key in ("area", "areas"):
+            if in_barrier:
+                return _build_barrier_target_spec(
+                    name=f"[{last}]",
+                    val=curr_val,
+                    value_type="rect",
+                    description="Barrier rectangle area. Toggle use_global_fill to false to customize local sides, blocks, and box_blocks.",
+                    base_children=("from", "to"),
+                )
             return FIELD_SPECS["area"]
+        if parent_key in ("crop", "crops"):
+            return FIELD_SPECS["crop"]
         if parent_key == "steps":
             return FieldSpec(
                 name=f"[{last}]",
@@ -754,6 +836,14 @@ def resolve_node_spec(root: Any, path: tuple) -> FieldSpec:
                 description=f"{axis} of the playfield grid.",
                 default_factory=lambda: 10,
             )
+        if parent_key == "step_range":
+            bound_name = "Start step" if last == 0 else "End step"
+            return FieldSpec(
+                name=f"step_range[{last}]",
+                value_type="int",
+                description=f"{bound_name} of the inclusive step range.",
+                default_factory=lambda: 1,
+            )
         if parent_key == "start":
             axis = "X (column)" if last == 0 else "Y (row)"
             return FieldSpec(
@@ -762,21 +852,36 @@ def resolve_node_spec(root: Any, path: tuple) -> FieldSpec:
                 description=f"{axis} coordinate of the player's starting position.",
                 default_factory=lambda: 0,
             )
-        if parent_key in ("from", "to"):
+        if parent_key in ("from", "to", "cell"):
             axis = "X (column)" if last == 0 else "Y (row)"
             return FieldSpec(
                 name=f"[{last}]",
                 value_type="int",
-                description=f"{axis} coordinate of the rectangle corner.",
+                description=f"{axis} coordinate.",
                 default_factory=lambda: 0,
             )
 
     key = FIELD_ALIASES.get(str(last), str(last))
 
-    # Context-dependent disambiguation
+    if key in ("area", "areas") and in_barrier and isinstance(curr_val, dict):
+        return _build_barrier_target_spec(
+            name=key,
+            val=curr_val,
+            value_type="rect",
+            description="Barrier rectangle area. Toggle use_global_fill to false to customize local sides, blocks, and box_blocks.",
+            base_children=("from", "to"),
+        )
+
+    if key == "crop" and isinstance(curr_val, dict) and not ("from" in curr_val and "to" in curr_val):
+        return FieldSpec(
+            name="crop",
+            value_type="dict",
+            description="Nested selector subtracted from the selected cells.",
+            optional_children=("individual_cells", "area"),
+        )
+
     if key == "mode":
-        grand_key = path[-3] if len(path) >= 3 and isinstance(path[-3], str) else ""
-        if grand_key in ("walls", "poison") or (isinstance(parent_val, dict) and ("blocks" in parent_val or "sides" in parent_val)):
+        if in_barrier or (isinstance(parent_val, dict) and ("blocks" in parent_val or "box_blocks" in parent_val or "sides" in parent_val)):
             return FieldSpec(
                 name="mode",
                 value_type="enum",
@@ -891,10 +996,14 @@ def get_missing_optional_fields(root: Any, path: tuple) -> list[str]:
     return [k for k in spec.optional_children if k not in val]
 
 
-def create_default_child_value(field_name: str, parent_val: Any = None) -> Any:
+def create_default_child_value(field_name: str, parent_val: Any = None, parent_path: tuple = ()) -> Any:
     """Create an appropriate initial value when adding a field to a dict."""
     if field_name == "mode" and isinstance(parent_val, dict) and parent_val.get("check") == "sequence":
         return "contains"
+    if field_name == "cells" and is_barrier_tree_path(parent_path):
+        return copy.deepcopy(create_empty_barrier_cells_selector())
+    if field_name == "area" and is_barrier_tree_path(parent_path):
+        return {"from": [None, None], "to": [None, None], "use_global_fill": True}
     spec = FIELD_SPECS.get(field_name)
     if spec and spec.default_factory is not None:
         return copy.deepcopy(spec.default_factory())

@@ -15,7 +15,7 @@ import pygame
 from .conditions import get_condition_cells, get_condition_requirements
 from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, EDIT_LEVEL_FILENAME, SIDE_PANEL_WIDTH
 from .editor import collect_validation_messages
-from .geometry import ALL_SIDES, in_bounds, is_coord, parse_sides, to_coord
+from .geometry import ALL_SIDES, in_bounds, is_coord, parse_bool, parse_sides, to_coord
 from .layout_sync import (
     GROUP_LETTERS,
     CellEntityRef,
@@ -31,12 +31,14 @@ from .level_schema import (
     CONDITION_CHECKS,
     create_default_child_value,
     create_empty_barrier,
+    create_empty_barrier_cell_item,
     create_empty_condition,
     create_empty_level,
     create_empty_movable,
     format_spec_documentation,
     get_missing_optional_fields,
     get_value_at_path,
+    is_barrier_tree_path,
     resolve_node_spec,
     set_value_at_path,
 )
@@ -736,11 +738,43 @@ class VisualLevelEditor:
             return f"[{last}]"
         return str(last)
 
+    def _fmt_coord_preview(self, pair: Any) -> str:
+        if isinstance(pair, list) and len(pair) == 2:
+            a = "?" if pair[0] is None else str(pair[0])
+            b = "?" if pair[1] is None else str(pair[1])
+            return f"[{a}, {b}]"
+        if isinstance(pair, dict) and "x" in pair and "y" in pair:
+            a = "?" if pair["x"] is None else str(pair["x"])
+            b = "?" if pair["y"] is None else str(pair["y"])
+            return f"[{a}, {b}]"
+        return str(pair)
+
     def _format_label_and_tag(self, key_label: str, val: Any) -> tuple[str, str]:
         if isinstance(val, dict):
+            if "cols" in val and "rows" in val:
+                c = "?" if val["cols"] is None else str(val["cols"])
+                r = "?" if val["rows"] is None else str(val["rows"])
+                return f"{key_label}: {c}x{r}", "container"
+            if "cell" in val and "use_global_fill" in val:
+                mode_tag = "global" if parse_bool(val.get("use_global_fill", True), True) else "local"
+                return f"{key_label}: {self._fmt_coord_preview(val['cell'])} ({mode_tag})", "container"
+            if "from" in val and "to" in val:
+                f_val, t_val = val["from"], val["to"]
+                if isinstance(f_val, (list, dict)) and isinstance(t_val, (list, dict)):
+                    base = f"{key_label}: {self._fmt_coord_preview(f_val)}..{self._fmt_coord_preview(t_val)}"
+                else:
+                    fs = "?" if f_val is None else str(f_val)
+                    ts = "?" if t_val is None else str(t_val)
+                    base = f"{key_label}: {fs}..{ts}"
+                if "use_global_fill" in val:
+                    mode_tag = "global" if parse_bool(val.get("use_global_fill", True), True) else "local"
+                    base = f"{base} [{mode_tag}]"
+                return base, "container"
             summary = f"({val['check']})" if "check" in val and val["check"] else f"{{{len(val)}}}"
             return f"{key_label}: {summary}", "container"
         if isinstance(val, list):
+            if len(val) == 2 and all(v is None or isinstance(v, (int, float)) for v in val):
+                return f"{key_label}: {self._fmt_coord_preview(val)}", "container"
             return f"{key_label} [{len(val)}]", "container"
         if val is None or val == "":
             shown = '""' if val == "" else "(empty)"
@@ -791,9 +825,21 @@ class VisualLevelEditor:
             paths_to_update.append((path[0],))
         elif len(path) >= 2 and path[-1] == "check":
             paths_to_update.append(path[:-1])
+        elif len(path) >= 3 and path[-1] in ("from", "to", "cell", "cols", "rows"):
+            paths_to_update.append(path[:-1])
 
         val = get_value_at_path(self.data, path)
-        if isinstance(val, list):
+        if isinstance(val, dict):
+            for k, child_v in val.items():
+                child_p = path + (k,)
+                paths_to_update.append(child_p)
+                if isinstance(child_v, list):
+                    for sub_i in range(len(child_v)):
+                        paths_to_update.append(child_p + (sub_i,))
+                elif isinstance(child_v, dict):
+                    for sub_k in child_v.keys():
+                        paths_to_update.append(child_p + (sub_k,))
+        elif isinstance(val, list):
             for idx in range(len(val)):
                 paths_to_update.append(path + (idx,))
 
@@ -1253,7 +1299,7 @@ class VisualLevelEditor:
         self._schedule_preview_update()
 
     # -------------------------------------------------------------------------
-    # Right panel: auto-saving inline editor & documentation
+    # Right panel: uniform auto-saving editors & documentation
     # -------------------------------------------------------------------------
 
     def _on_tree_select(self, _event) -> None:
@@ -1301,8 +1347,16 @@ class VisualLevelEditor:
             self._build_sides_editor(path, val)
         elif spec.value_type == "enum":
             self._build_enum_editor(path, val, spec)
-        elif spec.value_type == "coord" and isinstance(val, list):
+        elif spec.value_type == "coord" and isinstance(val, (list, dict)):
             self._build_coord_editor(path, val)
+        elif spec.value_type == "grid_size" and isinstance(val, (list, dict)):
+            self._build_grid_size_editor(path, val)
+        elif spec.value_type == "int_range" and isinstance(val, (list, dict)):
+            self._build_int_range_editor(path, val)
+        elif spec.value_type == "rect" and isinstance(val, dict) and ("from" in val and "to" in val):
+            self._build_rect_editor(path, val)
+            if get_missing_optional_fields(self.data, path):
+                self._build_dict_editor(path, val)
         elif isinstance(val, list):
             self._build_list_editor(path, val)
         elif isinstance(val, dict):
@@ -1333,10 +1387,21 @@ class VisualLevelEditor:
         if not path:
             return False
         if isinstance(path[-1], str):
-            return len(path) >= 2
+            if len(path) < 2:
+                return False
+            parent_val = get_value_at_path(self.data, path[:-1])
+            if isinstance(parent_val, dict) and path[-1] == "use_global_fill":
+                return False
+            if isinstance(parent_val, dict) and path[-1] == "cell" and "use_global_fill" in parent_val:
+                return False
+            return True
         if isinstance(path[-1], int):
             parent_path = path[:-1]
-            if parent_path and resolve_node_spec(self.data, parent_path).value_type == "coord":
+            if parent_path and resolve_node_spec(self.data, parent_path).value_type in (
+                "coord",
+                "grid_size",
+                "int_range",
+            ):
                 return False
             parent_list = self.data if parent_path == () else get_value_at_path(self.data, parent_path)
             if not isinstance(parent_list, list):
@@ -1371,6 +1436,10 @@ class VisualLevelEditor:
 
     def _apply_change(self, path: tuple, new_val: Any, extra_expand: tuple | None = None) -> None:
         """Apply structural/non-typing value change and refresh panels + preview."""
+        if path and path[-1] == "use_global_fill" and isinstance(new_val, bool):
+            self._apply_use_global_fill_toggle(path, new_val)
+            return
+
         expanded = self._collect_expanded_paths()
         if extra_expand is not None:
             expanded.add(extra_expand)
@@ -1378,6 +1447,196 @@ class VisualLevelEditor:
         self.refresh_tree(expand_paths=expanded)
         self.select_path(path)
         self._schedule_preview_update()
+
+    def _apply_use_global_fill_toggle(self, path: tuple, use_global: bool) -> None:
+        """Toggle use_global_fill and remove/restore local sides, blocks, box_blocks."""
+        parent_path = path[:-1]
+        parent_dict = get_value_at_path(self.data, parent_path)
+        if not isinstance(parent_dict, dict):
+            return
+
+        expanded = self._collect_expanded_paths()
+        parent_dict["use_global_fill"] = use_global
+
+        if use_global:
+            for local_key in ("sides", "blocks", "block", "type", "box_blocks", "box_type"):
+                parent_dict.pop(local_key, None)
+        else:
+            barrier = get_value_at_path(self.data, path[:3]) if len(path) >= 3 else None
+            default_sides = (
+                copy.deepcopy(barrier.get("sides", ["up", "down", "left", "right"]))
+                if isinstance(barrier, dict)
+                else ["up", "down", "left", "right"]
+            )
+            default_blocks = (
+                barrier.get("blocks", barrier.get("block", barrier.get("type", "both")))
+                if isinstance(barrier, dict)
+                else "both"
+            )
+            default_box_blocks = (
+                barrier.get("box_blocks", barrier.get("box_type", "both"))
+                if isinstance(barrier, dict)
+                else "both"
+            )
+            if "sides" not in parent_dict:
+                parent_dict["sides"] = default_sides
+            if "blocks" not in parent_dict and "block" not in parent_dict and "type" not in parent_dict:
+                parent_dict["blocks"] = default_blocks
+            if "box_blocks" not in parent_dict and "box_type" not in parent_dict:
+                parent_dict["box_blocks"] = default_box_blocks
+            expanded.add(parent_path)
+
+        self.refresh_tree(expand_paths=expanded)
+        self.select_path(path)
+        self._schedule_preview_update()
+
+    def _build_pair_editor(
+        self,
+        path: tuple,
+        val: Any,
+        label_a: str,
+        label_b: str,
+        key_a: str | int,
+        key_b: str | int,
+        is_dict_storage: bool,
+        allow_clear: bool = True,
+    ) -> None:
+        """Shared inline 2-integer auto-saving editor used by coord, grid_size, and int_range."""
+        row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
+        row.pack(fill=tk.X, pady=(0, 2))
+
+        if isinstance(val, dict):
+            raw_a = val.get(key_a)
+            raw_b = val.get(key_b)
+        elif isinstance(val, list):
+            raw_a = val[0] if len(val) > 0 else None
+            raw_b = val[1] if len(val) > 1 else None
+        else:
+            raw_a, raw_b = None, None
+
+        var_a = tk.StringVar(value="" if raw_a is None else str(raw_a))
+        var_b = tk.StringVar(value="" if raw_b is None else str(raw_b))
+        err_var = tk.StringVar(value="")
+
+        tk.Label(row, text=f"{label_a}:", bg=self.BG_PANEL, fg=self.FG_TEXT).pack(side=tk.LEFT)
+        tk.Entry(
+            row,
+            textvariable=var_a,
+            width=6,
+            bg=self.BG_INPUT,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Consolas", 10),
+        ).pack(side=tk.LEFT, padx=(4, 10), ipady=3)
+
+        tk.Label(row, text=f"{label_b}:", bg=self.BG_PANEL, fg=self.FG_TEXT).pack(side=tk.LEFT)
+        tk.Entry(
+            row,
+            textvariable=var_b,
+            width=6,
+            bg=self.BG_INPUT,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Consolas", 10),
+        ).pack(side=tk.LEFT, padx=(4, 10), ipady=3)
+
+        def parse_axis(raw: str) -> tuple[bool, int | None]:
+            s = raw.strip()
+            if s == "":
+                return (True, None)
+            try:
+                return (True, int(s))
+            except ValueError:
+                return (False, None)
+
+        def on_pair_write(*_args) -> None:
+            ok_a, na = parse_axis(var_a.get())
+            ok_b, nb = parse_axis(var_b.get())
+            if not ok_a or not ok_b:
+                err_var.set(f"{label_a} and {label_b} must be integers")
+                return
+            err_var.set("")
+            target = get_value_at_path(self.data, path)
+            if isinstance(target, dict) or is_dict_storage:
+                if isinstance(target, dict):
+                    target[key_a] = na
+                    target[key_b] = nb
+                    self._refresh_node_label_in_place(path)
+                    self._schedule_preview_update()
+                else:
+                    self._commit_inline_value(path, {key_a: na, key_b: nb})
+            else:
+                self._commit_inline_value(path, [na, nb])
+
+        var_a.trace_add("write", on_pair_write)
+        var_b.trace_add("write", on_pair_write)
+
+        if allow_clear:
+            def clear_pair() -> None:
+                var_a.set("")
+                var_b.set("")
+
+            tk.Button(
+                row,
+                text="Clear",
+                command=clear_pair,
+                bg="#444444",
+                fg=self.FG_TEXT,
+                relief=tk.FLAT,
+                padx=8,
+            ).pack(side=tk.LEFT)
+
+        tk.Label(
+            self.editor_box,
+            textvariable=err_var,
+            bg=self.BG_PANEL,
+            fg=self.FG_ERROR,
+            font=("Segoe UI", 8),
+            anchor=tk.W,
+        ).pack(fill=tk.X, pady=(2, 0))
+
+    def _build_coord_editor(self, path: tuple, val: Any) -> None:
+        if isinstance(val, dict):
+            self._build_pair_editor(path, val, "X", "Y", "x", "y", is_dict_storage=True)
+        else:
+            self._build_pair_editor(path, val, "X", "Y", 0, 1, is_dict_storage=False)
+
+    def _build_grid_size_editor(self, path: tuple, val: Any) -> None:
+        if isinstance(val, dict):
+            self._build_pair_editor(path, val, "Cols", "Rows", "cols", "rows", is_dict_storage=True)
+        else:
+            self._build_pair_editor(path, val, "Cols", "Rows", 0, 1, is_dict_storage=False)
+
+    def _build_int_range_editor(self, path: tuple, val: Any) -> None:
+        if isinstance(val, dict):
+            self._build_pair_editor(path, val, "From", "To", "from", "to", is_dict_storage=True)
+        else:
+            self._build_pair_editor(path, val, "From", "To", 0, 1, is_dict_storage=False)
+
+    def _build_rect_editor(self, path: tuple, val: dict) -> None:
+        """Inline 4-number editor (From X/Y, To X/Y) for rectangle areas and crops."""
+        self._build_pair_editor(
+            path + ("from",),
+            val.get("from"),
+            "From X",
+            "From Y",
+            0,
+            1,
+            is_dict_storage=isinstance(val.get("from"), dict),
+            allow_clear=True,
+        )
+        self._build_pair_editor(
+            path + ("to",),
+            val.get("to"),
+            "To X",
+            "To Y",
+            0,
+            1,
+            is_dict_storage=isinstance(val.get("to"), dict),
+            allow_clear=True,
+        )
 
     def _build_scalar_editor(self, path: tuple, val: Any, spec) -> None:
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
@@ -1549,86 +1808,6 @@ class VisualLevelEditor:
             padx=8,
         ).pack(side=tk.LEFT, padx=2)
 
-    def _build_coord_editor(self, path: tuple, val: list) -> None:
-        row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
-        row.pack(fill=tk.X)
-
-        x_val = val[0] if len(val) > 0 and val[0] is not None else ""
-        y_val = val[1] if len(val) > 1 and val[1] is not None else ""
-        x_var = tk.StringVar(value=str(x_val))
-        y_var = tk.StringVar(value=str(y_val))
-        err_var = tk.StringVar(value="")
-
-        tk.Label(row, text="X:", bg=self.BG_PANEL, fg=self.FG_TEXT).pack(side=tk.LEFT)
-        x_entry = tk.Entry(
-            row,
-            textvariable=x_var,
-            width=6,
-            bg=self.BG_INPUT,
-            fg="#ffffff",
-            insertbackground="#ffffff",
-            relief=tk.FLAT,
-            font=("Consolas", 10),
-        )
-        x_entry.pack(side=tk.LEFT, padx=(4, 10), ipady=3)
-
-        tk.Label(row, text="Y:", bg=self.BG_PANEL, fg=self.FG_TEXT).pack(side=tk.LEFT)
-        y_entry = tk.Entry(
-            row,
-            textvariable=y_var,
-            width=6,
-            bg=self.BG_INPUT,
-            fg="#ffffff",
-            insertbackground="#ffffff",
-            relief=tk.FLAT,
-            font=("Consolas", 10),
-        )
-        y_entry.pack(side=tk.LEFT, padx=(4, 10), ipady=3)
-
-        def parse_axis(raw: str) -> tuple[bool, int | None]:
-            s = raw.strip()
-            if s == "":
-                return (True, None)
-            try:
-                return (True, int(s))
-            except ValueError:
-                return (False, None)
-
-        def on_coord_write(*_args) -> None:
-            ok_x, nx = parse_axis(x_var.get())
-            ok_y, ny = parse_axis(y_var.get())
-            if not ok_x or not ok_y:
-                err_var.set("X and Y must be integers")
-                return
-            err_var.set("")
-            self._commit_inline_value(path, [nx, ny])
-
-        x_var.trace_add("write", on_coord_write)
-        y_var.trace_add("write", on_coord_write)
-
-        def clear_coord() -> None:
-            x_var.set("")
-            y_var.set("")
-
-        tk.Button(
-            row,
-            text="Clear",
-            command=clear_coord,
-            bg="#444444",
-            fg=self.FG_TEXT,
-            relief=tk.FLAT,
-            padx=8,
-        ).pack(side=tk.LEFT)
-
-        tk.Label(
-            self.editor_box,
-            textvariable=err_var,
-            bg=self.BG_PANEL,
-            fg=self.FG_ERROR,
-            font=("Segoe UI", 8),
-            anchor=tk.W,
-        ).pack(fill=tk.X, pady=(2, 0))
-
     def _build_list_editor(self, path: tuple, _val: list) -> None:
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
         row.pack(fill=tk.X)
@@ -1662,7 +1841,7 @@ class VisualLevelEditor:
     def _build_dict_editor(self, path: tuple, _val: dict) -> None:
         missing = get_missing_optional_fields(self.data, path)
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
-        row.pack(fill=tk.X)
+        row.pack(fill=tk.X, pady=(4, 0))
 
         if missing:
             field_var = tk.StringVar(value=missing[0])
@@ -1794,10 +1973,14 @@ class VisualLevelEditor:
             parent_path = path[:-1]
             idx = path[-1]
             parent_list = self.data if parent_path == () else get_value_at_path(self.data, parent_path)
-            is_coord_axis = bool(parent_path) and resolve_node_spec(self.data, parent_path).value_type == "coord"
+            is_fixed_pair = bool(parent_path) and resolve_node_spec(self.data, parent_path).value_type in (
+                "coord",
+                "grid_size",
+                "int_range",
+            )
             if (
                 isinstance(parent_list, list)
-                and not is_coord_axis
+                and not is_fixed_pair
                 and not (parent_path == () and len(parent_list) <= 1)
             ):
                 menu.add_command(label="Duplicate item", command=lambda: self._duplicate_list_item(parent_path, idx))
@@ -1867,6 +2050,7 @@ class VisualLevelEditor:
 
     def _append_default_list_item(self, list_path: tuple) -> None:
         key = list_path[-1] if list_path and isinstance(list_path[-1], str) else ""
+        in_barrier = is_barrier_tree_path(list_path)
         if list_path == ():
             item: Any = create_empty_level()
         elif key in ("walls", "poison"):
@@ -1874,8 +2058,14 @@ class VisualLevelEditor:
         elif key == "movable":
             item = create_empty_movable()
         elif key == "individual_cells":
-            item = [0, 0]
-        elif key in ("area", "areas", "crop", "crops"):
+            item = create_empty_barrier_cell_item() if in_barrier else [0, 0]
+        elif key in ("area", "areas"):
+            item = (
+                {"from": [0, 0], "to": [0, 0], "use_global_fill": True}
+                if in_barrier
+                else {"from": [0, 0], "to": [0, 0]}
+            )
+        elif key in ("crop", "crops"):
             item = {"from": [0, 0], "to": [0, 0]}
         elif key == "steps":
             item = 1
@@ -1891,7 +2081,7 @@ class VisualLevelEditor:
             return
         expanded = self._collect_expanded_paths()
         expanded.add(dict_path)
-        target_dict[field_name] = create_default_child_value(field_name, target_dict)
+        target_dict[field_name] = create_default_child_value(field_name, target_dict, dict_path)
         new_path = dict_path + (field_name,)
         expanded.add(new_path)
         self.refresh_tree(expand_paths=expanded)
@@ -1913,7 +2103,29 @@ class VisualLevelEditor:
         elif value_type == "bool":
             self._apply_change(path, False)
         elif value_type == "coord":
-            self._apply_change(path, [None, None])
+            val = get_value_at_path(self.data, path)
+            cleared = {"x": None, "y": None} if isinstance(val, dict) else [None, None]
+            self._apply_change(path, cleared)
+        elif value_type == "grid_size":
+            val = get_value_at_path(self.data, path)
+            cleared = [None, None] if isinstance(val, list) else {"cols": None, "rows": None}
+            self._apply_change(path, cleared)
+        elif value_type == "int_range":
+            val = get_value_at_path(self.data, path)
+            cleared = [None, None] if isinstance(val, list) else {"from": None, "to": None}
+            self._apply_change(path, cleared)
+        elif value_type == "rect":
+            val = get_value_at_path(self.data, path)
+            if isinstance(val, dict):
+                cleared_rect: dict[str, Any] = {"from": [None, None], "to": [None, None]}
+                if "use_global_fill" in val:
+                    cleared_rect["use_global_fill"] = val["use_global_fill"]
+                    for k in ("sides", "blocks", "box_blocks"):
+                        if k in val:
+                            cleared_rect[k] = val[k]
+                self._apply_change(path, cleared_rect)
+            else:
+                self._apply_change(path, {})
         elif value_type in ("list", "sides"):
             self._apply_change(path, [])
         elif value_type == "dict":
