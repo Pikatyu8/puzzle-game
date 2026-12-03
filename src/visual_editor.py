@@ -96,6 +96,7 @@ class VisualLevelEditor:
         self.preview_status_var = tk.StringVar(value="Live Preview (No Player)")
         self.preview_hints_enabled: bool = True
         self._preview_photo: tk.PhotoImage | None = None
+        self._preview_image_id: int | None = None
         self._preview_after_id: str | None = None
 
         self._configure_styles()
@@ -1151,6 +1152,7 @@ class VisualLevelEditor:
             highlightthickness=0,
             bd=0,
         )
+        self._preview_image_id = None
         self.preview_canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.preview_canvas.bind("<Configure>", lambda _e: self._schedule_preview_update(delay_ms=50))
 
@@ -1176,6 +1178,7 @@ class VisualLevelEditor:
         self.preview_canvas = None
         self.preview_hints_btn = None
         self._preview_photo = None
+        self._preview_image_id = None
         self._sync_preview_buttons()
 
     def _sync_preview_buttons(self) -> None:
@@ -1307,13 +1310,19 @@ class VisualLevelEditor:
             photo = tk.PhotoImage(data=ppm_bytes, format="PPM")
             self._preview_photo = photo
 
-            self.preview_canvas.delete("all")
-            self.preview_canvas.create_image(0, 0, anchor=tk.NW, image=photo)
+            if self._preview_image_id is None:
+                self._preview_image_id = self.preview_canvas.create_image(
+                    0, 0, anchor=tk.NW, image=photo
+                )
+            else:
+                self.preview_canvas.itemconfigure(self._preview_image_id, image=photo)
+            self.preview_canvas.update_idletasks()
 
             lvl_name = raw_level.get("name") or f"Level {idx + 1}"
             self.preview_status_var.set(f"{lvl_name} ({cols}x{rows}) — Live Preview (No Player)")
         except Exception as exc:
             self.preview_status_var.set(f"Preview error: {exc}")
+            print(f"[PREVIEW ERROR] {exc}")
 
     # -------------------------------------------------------------------------
     # Toolbar file & testing actions

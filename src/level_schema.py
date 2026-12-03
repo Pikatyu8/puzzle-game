@@ -723,6 +723,14 @@ def resolve_node_spec(root: Any, path: tuple) -> FieldSpec:
             return FIELD_SPECS["moves"]
         if parent_key == "sides":
             return FIELD_SPECS["sides"]
+        if parent_key == "grid":
+            axis = "Columns (width)" if last == 0 else "Rows (height)"
+            return FieldSpec(
+                name=f"grid[{last}]",
+                value_type="int",
+                description=f"{axis} of the playfield grid.",
+                default_factory=lambda: 10,
+            )
         if parent_key == "start":
             axis = "X (column)" if last == 0 else "Y (row)"
             return FieldSpec(

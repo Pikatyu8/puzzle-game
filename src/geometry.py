@@ -107,17 +107,35 @@ def to_coord(item) -> tuple[int, int]:
     raise ValueError(f"Unsupported coordinate format: {item}")
 
 
+def _to_positive_int(value: object, fallback: int) -> int:
+    if _is_number(value):
+        num = int(value)
+        return num if num > 0 else fallback
+    if isinstance(value, str):
+        try:
+            num = int(value.strip())
+            return num if num > 0 else fallback
+        except ValueError:
+            return fallback
+    return fallback
+
+
 def parse_grid_dims(grid_spec, default: tuple[int, int] = (16, 12)) -> tuple[int, int]:
-    """Parse grid size from [cols, rows] or {'cols': ..., 'rows': ...}."""
+    """Parse grid size from [cols, rows] or {'cols': ..., 'rows': ...} with per-axis fallback."""
+    def_cols, def_rows = default
+    raw_cols: object = None
+    raw_rows: object = None
+
     if isinstance(grid_spec, (list, tuple)) and len(grid_spec) == 2:
-        if _is_number(grid_spec[0]) and _is_number(grid_spec[1]):
-            return (int(grid_spec[0]), int(grid_spec[1]))
+        raw_cols, raw_rows = grid_spec[0], grid_spec[1]
     elif isinstance(grid_spec, dict):
-        cols = grid_spec.get("cols", grid_spec.get("width"))
-        rows = grid_spec.get("rows", grid_spec.get("height"))
-        if _is_number(cols) and _is_number(rows):
-            return (int(cols), int(rows))
-    return default
+        raw_cols = grid_spec.get("cols", grid_spec.get("width"))
+        raw_rows = grid_spec.get("rows", grid_spec.get("height"))
+
+    return (
+        _to_positive_int(raw_cols, def_cols),
+        _to_positive_int(raw_rows, def_rows),
+    )
 
 
 def is_valid_grid_spec(grid_spec) -> bool:
