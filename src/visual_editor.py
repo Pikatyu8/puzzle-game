@@ -46,6 +46,7 @@ from .movable import parse_movable_data
 from .paths import (
     build_launch_command,
     ensure_external_level_dir,
+    get_app_version,
     get_external_root,
     get_level_file_path,
 )
@@ -296,7 +297,7 @@ class VisualLevelEditor:
 
     def __init__(self, initial_file: str | None = None):
         self.root = tk.Tk()
-        self.root.title("Puzzle Level Visual Editor")
+        self.root.title(f"Puzzle Level Visual Editor v{get_app_version()}")
         self.root.geometry("1180x760")
         self.root.configure(bg=self.BG_DARK)
 

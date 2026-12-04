@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-from .config import LEVEL_FILES_DIR
+from .config import DEFAULT_APP_VERSION, LEVEL_FILES_DIR, VERSION_FILENAME
 
 
 def get_project_root() -> Path:
@@ -62,3 +62,20 @@ def ensure_external_level_dir() -> Path:
     level_dir = get_level_files_dir(is_internal=False)
     level_dir.mkdir(parents=True, exist_ok=True)
     return level_dir
+
+
+def get_app_version() -> str:
+    """Read application version from bundled version.txt (works in PyInstaller _MEIPASS temp/_internal)."""
+    candidates = (
+        get_bundle_root() / VERSION_FILENAME,
+        get_external_root() / VERSION_FILENAME,
+    )
+    for path in candidates:
+        try:
+            if path.is_file():
+                raw = path.read_text(encoding="utf-8").strip()
+                if raw:
+                    return raw.lstrip("vV")
+        except OSError:
+            continue
+    return DEFAULT_APP_VERSION

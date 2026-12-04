@@ -27,7 +27,7 @@ from .dev_tools import DevTools
 from .geometry import move_char_to_direction
 from .level_loader import calculate_target_pos, load_levels_from_file, process_level_data
 from .movable import MovableManager, parse_movable_data
-from .paths import build_launch_command, get_external_root, get_level_file_path
+from .paths import build_launch_command, get_app_version, get_external_root, get_level_file_path
 from .renderer import (
     GridLayout,
     compute_grid_layout,
@@ -151,7 +151,8 @@ def run_game(
 
         name = lvl.get("name", f"Level {idx + 1}")
         mode_prefix = "[EDIT] " if editor_mode else ""
-        pygame.display.set_caption(f"{mode_prefix}{name} ({cols}x{rows})")
+        app_version = get_app_version()
+        pygame.display.set_caption(f"{mode_prefix}{name} ({cols}x{rows}) - v{app_version}")
 
     def restore_snapshot(data: dict) -> None:
         nonlocal player_pos, path_positions, player_history, show_requirements, grab_dir
@@ -401,6 +402,10 @@ def run_game(
 
 def main() -> None:
     """CLI menu to select game mode and starting level."""
+    if "--version" in sys.argv or "-V" in sys.argv:
+        print(get_app_version())
+        return
+
     if "--visual-editor" in sys.argv:
         from .visual_editor import launch_visual_editor
 
@@ -431,7 +436,7 @@ def main() -> None:
         return
 
     print("\n" + "=" * 50)
-    print("          GRID PUZZLE GAME")
+    print(f"          GRID PUZZLE GAME v{get_app_version()}")
     print("=" * 50)
     print("\nSelect mode:")
     print(f"  1 - Load level_files/{MAIN_LEVELS_FILENAME} (main levels)")
