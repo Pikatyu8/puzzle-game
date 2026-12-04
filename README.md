@@ -9,6 +9,10 @@ A grid-based puzzle game with directional barriers, lethal poison edges, pushabl
 - Make sure Python 3.10+ and `pygame` are installed (`pip install pygame`).
 - Run `python main.py` from the project root directory.
 
+## Running with .exe
+- Download updater from [releases](https://github.com/Pikatyu8/puzzle-game/releases/download/updater/updater.exe) and run it.
+- When new version is aviable, run it again.
+
 ### Startup Modes
 
 - `1` — Play built-in levels from `level_files/levels.json`.
