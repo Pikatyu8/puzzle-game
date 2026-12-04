@@ -36,3 +36,6 @@ puzzle-game.spec
 updater.spec
 puzzle-game.spec
 verify_level.py
+ai_studio_tools.py
+_workspace_level.json
+preview.png
