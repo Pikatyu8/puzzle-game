@@ -35,3 +35,4 @@ main.spec
 puzzle-game.spec
 updater.spec
 puzzle-game.spec
+verify_level.py
