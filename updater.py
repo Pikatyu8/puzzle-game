@@ -27,10 +27,22 @@ USER_AGENT = "PuzzleGame-Updater/1.0"
 
 
 def get_default_app_dir() -> Path:
-    """Return the directory containing the game and updater executables."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
+    """Return the directory containing the game executable (supports nested 'puzzle-game' folder)."""
+    base_dir = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
+    if (base_dir / GAME_EXE_NAME).exists() or (base_dir / INTERNAL_DIR_NAME).exists():
+        return base_dir
+
+    nested_dir = base_dir / "puzzle-game"
+    if nested_dir.is_dir() and (
+        (nested_dir / GAME_EXE_NAME).exists() or (nested_dir / INTERNAL_DIR_NAME).exists()
+    ):
+        return nested_dir
+
+    return base_dir
 
 
 def parse_version(raw_version: str) -> tuple[int, ...]:
@@ -81,9 +93,9 @@ def get_local_version(app_dir: Path) -> tuple[str | None, str]:
                 timeout=8,
             )
             if proc.returncode == 0:
-                out = proc.stdout.strip().lstrip("vV")
-                if out and re.match(r"^\d+(?:\.\d+)*", out):
-                    return (out, f"{GAME_EXE_NAME} --version")
+                lines = [ln.strip().lstrip("vV") for ln in proc.stdout.splitlines() if ln.strip()]
+                if lines and re.match(r"^\d+(?:\.\d+)*", lines[-1]):
+                    return (lines[-1], f"{GAME_EXE_NAME} --version")
         except (OSError, subprocess.SubprocessError):
             pass
 
