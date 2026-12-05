@@ -1,0 +1,40 @@
+{
+  "name": "Dim Poison & Solid White Walls",
+  "description": "Paints cells with poison on all 4 sides dim red (#600000) and recolors walls on all 4 sides to solid white (#ffffff).",
+  "colors": {},
+  "rules": [
+    {
+      "name": "full_poison_dim_red",
+      "target": "cell",
+      "color": "#600000",
+      "priority": 1,
+      "when": {
+        "current": {
+          "poison": {
+            "sides": ["up", "down", "left", "right"],
+            "sides_op": "AND"
+          }
+        }
+      }
+    },
+    {
+      "name": "full_wall_solid_white",
+      "target": "barriers",
+      "color": "#ffffff",
+      "priority": 10,
+      "where": {
+        "walls": {
+          "sides": ["up", "down", "left", "right"]
+        }
+      },
+      "when": {
+        "current": {
+          "walls": {
+            "sides": ["up", "down", "left", "right"],
+            "sides_op": "AND"
+          }
+        }
+      }
+    }
+  ]
+}

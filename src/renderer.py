@@ -6,25 +6,14 @@ import pygame
 
 from .config import (
     COLOR_AVOID_STEP,
-    COLOR_BG,
-    COLOR_BLOCKED_MARK,
     COLOR_CONDITION_HINT,
     COLOR_DEV_COORDS,
     COLOR_EDITOR_BG,
-    COLOR_EDITOR_HIGHLIGHT,
     COLOR_EDITOR_HINT,
     COLOR_EDITOR_MODE,
     COLOR_GLOBAL_DEFAULT,
     COLOR_GLOBAL_REQ,
     COLOR_GLOBAL_SEQ,
-    COLOR_GRID,
-    COLOR_GROUP_LINK,
-    COLOR_MOVABLE,
-    COLOR_MOVABLE_BORDER,
-    COLOR_PANEL_BG,
-    COLOR_PLAYER,
-    COLOR_PLAYER_DIM_BORDER,
-    COLOR_POISON,
     COLOR_REQUIRE_STEP,
     COLOR_REQUIREMENT,
     COLOR_REQUIREMENT_AVOID,
@@ -32,14 +21,19 @@ from .config import (
     COLOR_REQUIREMENT_DEFAULT,
     COLOR_REQUIREMENT_END,
     COLOR_REQUIREMENT_VISIT,
-    COLOR_TARGET,
-    COLOR_TEXT,
-    COLOR_WALL,
     GRID_PADDING_RATIO,
     SCREEN_FILL_RATIO,
     SIDE_PANEL_WIDTH,
 )
 from .geometry import DOWN, LEFT, RIGHT, UP, are_neighbors
+from .level_styles import (
+    DEFAULT_PALETTE,
+    LevelStyle,
+    StylePalette,
+    StyleRenderPlan,
+    StyledBarrierEdge,
+    build_style_render_plan,
+)
 
 _font_cache: dict[tuple[int, bool], pygame.font.Font] = {}
 
@@ -188,33 +182,63 @@ def wrap_text(text: str, font: pygame.font.Font, max_width: int) -> list[str]:
     return lines if lines else [text]
 
 
-def draw_condition_hints(surface: pygame.Surface, condition_cells: list, cell_size: int) -> None:
+def draw_condition_hints(
+    surface: pygame.Surface,
+    condition_cells: list,
+    cell_size: int,
+    color: tuple[int, int, int] = COLOR_CONDITION_HINT,
+) -> None:
     """Highlight cells referenced by level conditions."""
     for cell in condition_cells:
         pygame.draw.rect(
             surface,
-            COLOR_CONDITION_HINT,
+            color,
             (cell[0] * cell_size, cell[1] * cell_size, cell_size, cell_size),
         )
 
 
-def draw_target_cell(surface: pygame.Surface, target_pos: tuple[int, int] | None, cell_size: int) -> None:
+def draw_cell_fills(
+    surface: pygame.Surface,
+    cell_fills: list[tuple[tuple[int, int], tuple[int, int, int]]],
+    cell_size: int,
+) -> None:
+    """Fill grid cells matched by custom style rules."""
+    for pos, fill_color in cell_fills:
+        pygame.draw.rect(
+            surface,
+            fill_color,
+            (pos[0] * cell_size, pos[1] * cell_size, cell_size, cell_size),
+        )
+
+
+def draw_target_cell(
+    surface: pygame.Surface,
+    target_pos: tuple[int, int] | None,
+    cell_size: int,
+    palette: StylePalette = DEFAULT_PALETTE,
+) -> None:
     """Draw the sequence level target destination square."""
     if not target_pos:
         return
     pygame.draw.rect(
         surface,
-        COLOR_TARGET,
+        palette.target,
         (target_pos[0] * cell_size, target_pos[1] * cell_size, cell_size, cell_size),
     )
 
 
-def draw_grid(surface: pygame.Surface, width: int, height: int, cell_size: int) -> None:
+def draw_grid(
+    surface: pygame.Surface,
+    width: int,
+    height: int,
+    cell_size: int,
+    palette: StylePalette = DEFAULT_PALETTE,
+) -> None:
     """Draw the background grid lines."""
     for x in range(0, width + 1, cell_size):
-        pygame.draw.line(surface, COLOR_GRID, (x, 0), (x, height))
+        pygame.draw.line(surface, palette.grid, (x, 0), (x, height))
     for y in range(0, height + 1, cell_size):
-        pygame.draw.line(surface, COLOR_GRID, (0, y), (width, y))
+        pygame.draw.line(surface, palette.grid, (0, y), (width, y))
 
 
 def _draw_barrier_triangle(
@@ -252,58 +276,118 @@ def _draw_barrier_triangle(
     pygame.draw.polygon(surface, color, pts)
 
 
-def draw_barriers(surface: pygame.Surface, barriers_data, color: tuple[int, int, int], cell_size: int) -> None:
-    """Draw wall or poison directional barriers and optional orange box-passability indicators."""
+def _draw_single_barrier_edge(
+    surface: pygame.Surface,
+    b_pos: tuple[int, int],
+    side: str,
+    b_type: str,
+    box_type: str,
+    color: tuple[int, int, int],
+    box_indicator_color: tuple[int, int, int],
+    cell_size: int,
+    along_shift: float,
+) -> None:
+    """Draw a single directional barrier edge and optional box-passability triangles."""
+    px, py = b_pos
+    x, y = px * cell_size, py * cell_size
+
+    if side == UP:
+        start, end = (x, y), (x + cell_size, y)
+    elif side == DOWN:
+        start, end = (x, y + cell_size), (x + cell_size, y + cell_size)
+    elif side == LEFT:
+        start, end = (x, y), (x, y + cell_size)
+    elif side == RIGHT:
+        start, end = (x + cell_size, y), (x + cell_size, y + cell_size)
+    else:
+        return
+
+    pygame.draw.line(surface, color, start, end, 5 if b_type == "both" else 3)
+
+    has_player_tri = b_type in ("inner", "outer")
+    has_box_tri = box_type in ("inner", "outer", "none")
+
+    player_offset = -along_shift if (has_player_tri and has_box_tri) else 0.0
+    box_offset = along_shift if (has_player_tri and has_box_tri) else 0.0
+
+    if has_player_tri:
+        _draw_barrier_triangle(surface, start, end, side, b_type, color, along_offset=player_offset)
+
+    if box_type in ("inner", "outer"):
+        _draw_barrier_triangle(
+            surface, start, end, side, box_type, box_indicator_color, along_offset=box_offset
+        )
+    elif box_type == "none":
+        _draw_barrier_triangle(
+            surface, start, end, side, "inner", box_indicator_color, along_offset=box_offset
+        )
+        _draw_barrier_triangle(
+            surface, start, end, side, "outer", box_indicator_color, along_offset=box_offset
+        )
+
+
+def draw_barriers(
+    surface: pygame.Surface,
+    barriers_data,
+    color: tuple[int, int, int],
+    cell_size: int,
+    box_indicator_color: tuple[int, int, int] = DEFAULT_PALETTE.movable,
+) -> None:
+    """Draw wall or poison directional barriers and optional box-passability indicators."""
     if not barriers_data:
         return
 
     along_shift = min(6.0, cell_size * 0.18)
 
     for barrier in barriers_data:
-        b_pos = barrier[0]
+        b_pos = (int(barrier[0][0]), int(barrier[0][1]))
         side = barrier[1]
         b_type = barrier[2]
         box_type = barrier[3] if len(barrier) >= 4 else "both"
-
-        px, py = b_pos
-        x, y = px * cell_size, py * cell_size
-
-        if side == UP:
-            start, end = (x, y), (x + cell_size, y)
-        elif side == DOWN:
-            start, end = (x, y + cell_size), (x + cell_size, y + cell_size)
-        elif side == LEFT:
-            start, end = (x, y), (x, y + cell_size)
-        elif side == RIGHT:
-            start, end = (x + cell_size, y), (x + cell_size, y + cell_size)
-        else:
-            continue
-
-        pygame.draw.line(surface, color, start, end, 5 if b_type == "both" else 3)
-
-        has_player_tri = b_type in ("inner", "outer")
-        has_box_tri = box_type in ("inner", "outer", "none")
-
-        player_offset = -along_shift if (has_player_tri and has_box_tri) else 0.0
-        box_offset = along_shift if (has_player_tri and has_box_tri) else 0.0
-
-        if has_player_tri:
-            _draw_barrier_triangle(surface, start, end, side, b_type, color, along_offset=player_offset)
-
-        if box_type in ("inner", "outer"):
-            _draw_barrier_triangle(
-                surface, start, end, side, box_type, COLOR_MOVABLE, along_offset=box_offset
-            )
-        elif box_type == "none":
-            _draw_barrier_triangle(
-                surface, start, end, side, "inner", COLOR_MOVABLE, along_offset=box_offset
-            )
-            _draw_barrier_triangle(
-                surface, start, end, side, "outer", COLOR_MOVABLE, along_offset=box_offset
-            )
+        _draw_single_barrier_edge(
+            surface,
+            b_pos,
+            side,
+            b_type,
+            box_type,
+            color,
+            box_indicator_color,
+            cell_size,
+            along_shift,
+        )
 
 
-def draw_step_numbers(surface: pygame.Surface, path_positions: list[tuple[int, int]], cell_size: int) -> None:
+def draw_styled_barriers(
+    surface: pygame.Surface,
+    barrier_edges: list[StyledBarrierEdge],
+    cell_size: int,
+    palette: StylePalette = DEFAULT_PALETTE,
+) -> None:
+    """Draw priority-sorted barriers with per-edge color overrides."""
+    if not barrier_edges:
+        return
+
+    along_shift = min(6.0, cell_size * 0.18)
+    for edge in barrier_edges:
+        _draw_single_barrier_edge(
+            surface,
+            edge.pos,
+            edge.side,
+            edge.barrier_type,
+            edge.box_barrier_type,
+            edge.color,
+            palette.movable,
+            cell_size,
+            along_shift,
+        )
+
+
+def draw_step_numbers(
+    surface: pygame.Surface,
+    path_positions: list[tuple[int, int]],
+    cell_size: int,
+    palette: StylePalette = DEFAULT_PALETTE,
+) -> None:
     """Render visited step numbers inside cells (up to 9 per cell)."""
     cell_data: dict[tuple[int, int], list[int]] = {}
     for step, pos in enumerate(path_positions):
@@ -318,7 +402,7 @@ def draw_step_numbers(surface: pygame.Surface, path_positions: list[tuple[int, i
                 if val >= 100
                 else get_font(max(10, cell_size // 5))
             )
-            ts = font.render(str(val), True, COLOR_TEXT)
+            ts = font.render(str(val), True, palette.text)
             surface.blit(
                 ts,
                 (
@@ -328,16 +412,22 @@ def draw_step_numbers(surface: pygame.Surface, path_positions: list[tuple[int, i
             )
 
 
-def draw_movable_objects(surface: pygame.Surface, manager, cell_size: int, dim: bool = False) -> None:
+def draw_movable_objects(
+    surface: pygame.Surface,
+    manager,
+    cell_size: int,
+    dim: bool = False,
+    palette: StylePalette = DEFAULT_PALETTE,
+) -> None:
     """Render all movable boxes, group links, and directional push locks."""
     if manager is None or manager.is_empty():
         return
 
     factor = 0.4 if dim else 1.0
-    c_movable = dim_color(COLOR_MOVABLE, factor)
-    c_border = dim_color(COLOR_MOVABLE_BORDER, factor)
-    c_mark = dim_color(COLOR_BLOCKED_MARK, factor)
-    c_link = dim_color(COLOR_GROUP_LINK, factor)
+    c_movable = dim_color(palette.movable, factor)
+    c_border = dim_color(palette.movable_border, factor)
+    c_mark = dim_color(palette.blocked_mark, factor)
+    c_link = dim_color(palette.group_link, factor)
 
     groups = manager.get_groups()
     for positions in groups.values():
@@ -418,6 +508,7 @@ def draw_player(
     cell_size: int,
     dim: bool = False,
     grabbing: bool = False,
+    palette: StylePalette = DEFAULT_PALETTE,
 ) -> None:
     """Draw the player circle (with an orange outline when holding a box)."""
     px = player_pos[0] * cell_size + cell_size // 2
@@ -426,30 +517,36 @@ def draw_player(
     factor = 0.4 if dim else 1.0
 
     if grabbing:
-        outer_color = dim_color(COLOR_MOVABLE, factor)
-        inner_color = dim_color(COLOR_PLAYER, factor)
+        outer_color = dim_color(palette.movable, factor)
+        inner_color = dim_color(palette.player, factor)
         inner_radius = max(1, int(radius * 0.8))
         pygame.draw.circle(surface, outer_color, (px, py), radius)
         pygame.draw.circle(surface, inner_color, (px, py), inner_radius)
     else:
-        color = dim_color(COLOR_PLAYER, factor)
+        color = dim_color(palette.player, factor)
         pygame.draw.circle(surface, color, (px, py), radius)
 
     if dim:
-        pygame.draw.circle(surface, COLOR_PLAYER_DIM_BORDER, (px, py), radius, 1)
+        pygame.draw.circle(surface, palette.player_dim_border, (px, py), radius, 1)
 
 
-def draw_start_pos(surface: pygame.Surface, start_pos, cell_size: int, dim: bool = False) -> None:
+def draw_start_pos(
+    surface: pygame.Surface,
+    start_pos,
+    cell_size: int,
+    dim: bool = False,
+    palette: StylePalette = DEFAULT_PALETTE,
+) -> None:
     """Draw a start position marker circle (half the radius of the player circle)."""
     if not start_pos:
         return
     px = start_pos[0] * cell_size + cell_size // 2
     py = start_pos[1] * cell_size + cell_size // 2
     radius = max(2, int(cell_size * 0.2))
-    color = dim_color(COLOR_PLAYER, 0.4) if dim else COLOR_PLAYER
+    color = dim_color(palette.player, 0.4) if dim else palette.player
     pygame.draw.circle(surface, color, (px, py), radius)
     if dim:
-        pygame.draw.circle(surface, COLOR_PLAYER_DIM_BORDER, (px, py), radius, 1)
+        pygame.draw.circle(surface, palette.player_dim_border, (px, py), radius, 1)
 
 
 def draw_requirements(surface: pygame.Surface, requirements: dict, cell_size: int) -> None:
@@ -523,7 +620,7 @@ def draw_highlight_cells(
     if not highlight_cells:
         return
     overlay = pygame.Surface((cell_size, cell_size), pygame.SRCALPHA)
-    overlay.fill(COLOR_EDITOR_HIGHLIGHT)
+    overlay.fill((180, 70, 255, 95))
     for cx, cy in highlight_cells:
         surface.blit(overlay, (cx * cell_size, cy * cell_size))
 
@@ -549,6 +646,7 @@ def draw_global_requirements(
     font: pygame.font.Font,
     panel_x_start: int,
     panel_width: int = SIDE_PANEL_WIDTH,
+    palette: StylePalette = DEFAULT_PALETTE,
 ) -> None:
     """Draw global level constraints in the right side panel."""
     y = 10
@@ -573,7 +671,7 @@ def draw_global_requirements(
         total_height = sum(font.get_height() for _ in lines) + line_spacing * (len(lines) - 1)
 
         bg_rect = pygame.Rect(panel_x_start + 5, y - 3, max(20, panel_width - 10), total_height + 10)
-        pygame.draw.rect(surface, COLOR_PANEL_BG, bg_rect)
+        pygame.draw.rect(surface, palette.panel_bg, bg_rect)
         pygame.draw.rect(surface, color, bg_rect, 1)
 
         line_y = y
@@ -629,28 +727,52 @@ def render_level_to_surface(
     editor_mode: bool = False,
     grabbing: bool = False,
     panel_width: int = SIDE_PANEL_WIDTH,
+    style: LevelStyle | None = None,
+    style_plan: StyleRenderPlan | None = None,
 ) -> None:
     """Render an entire level frame onto target_surface (shared by game and visual preview)."""
-    target_surface.fill(COLOR_BG)
-    game_surface.fill(COLOR_BG)
+    palette = style.palette if style is not None else DEFAULT_PALETTE
+
+    target_surface.fill(palette.bg)
+    game_surface.fill(palette.bg)
 
     is_preview = show_requirements and bool(level_requirements)
 
-    draw_condition_hints(game_surface, condition_cells, layout.cell_size)
-    draw_target_cell(game_surface, target_grid_pos, layout.cell_size)
-    draw_grid(game_surface, layout.grid_w, layout.grid_h, layout.cell_size)
-    draw_barriers(game_surface, walls_data, COLOR_WALL, layout.cell_size)
-    draw_barriers(game_surface, poison_data, COLOR_POISON, layout.cell_size)
+    draw_condition_hints(game_surface, condition_cells, layout.cell_size, color=palette.condition_hint)
+    draw_target_cell(game_surface, target_grid_pos, layout.cell_size, palette=palette)
+
+    if style is not None and style_plan is None:
+        style_plan = build_style_render_plan(
+            style, walls_data, poison_data, layout.grid_cols, layout.grid_rows
+        )
+
+    if style_plan is not None and style_plan.cell_fills:
+        draw_cell_fills(game_surface, style_plan.cell_fills, layout.cell_size)
+
+    draw_grid(game_surface, layout.grid_w, layout.grid_h, layout.cell_size, palette=palette)
+
+    if style_plan is not None:
+        draw_styled_barriers(game_surface, style_plan.barrier_edges, layout.cell_size, palette=palette)
+    else:
+        draw_barriers(game_surface, walls_data, palette.wall, layout.cell_size, palette.movable)
+        draw_barriers(game_surface, poison_data, palette.poison, layout.cell_size, palette.movable)
 
     if path_positions and not is_preview:
-        draw_step_numbers(game_surface, path_positions, layout.cell_size)
+        draw_step_numbers(game_surface, path_positions, layout.cell_size, palette=palette)
 
-    draw_movable_objects(game_surface, movable_manager, layout.cell_size, dim=is_preview)
+    draw_movable_objects(game_surface, movable_manager, layout.cell_size, dim=is_preview, palette=palette)
 
     if player_pos is not None:
-        draw_player(game_surface, player_pos, layout.cell_size, dim=is_preview, grabbing=grabbing)
+        draw_player(
+            game_surface,
+            player_pos,
+            layout.cell_size,
+            dim=is_preview,
+            grabbing=grabbing,
+            palette=palette,
+        )
     elif start_pos is not None:
-        draw_start_pos(game_surface, start_pos, layout.cell_size, dim=is_preview)
+        draw_start_pos(game_surface, start_pos, layout.cell_size, dim=is_preview, palette=palette)
 
     if show_requirements and level_requirements:
         draw_requirements(game_surface, level_requirements, layout.cell_size)
@@ -671,6 +793,7 @@ def render_level_to_surface(
             req_font,
             layout.window_w - panel_width,
             panel_width=panel_width,
+            palette=palette,
         )
 
     if editor_mode and panel_width > 0:

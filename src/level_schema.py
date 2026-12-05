@@ -259,7 +259,7 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         name="level",
         value_type="dict",
         description="A single puzzle level definition containing grid dimensions, start position, barriers, movables, and win conditions.",
-        optional_children=("name", "type", "grid", "start", "gamemodes", "ans", "conditions", "movable", "walls", "poison", "hint", "layout"),
+        optional_children=("name", "type", "style", "grid", "start", "gamemodes", "ans", "conditions", "movable", "walls", "poison", "hint", "layout"),
     ),
     "name": FieldSpec(
         name="name",
@@ -318,6 +318,12 @@ FIELD_SPECS: dict[str, FieldSpec] = {
         name="ans",
         value_type="moves",
         description="Expected move solution string (e.g., 'u d l r' or 'up right down') used when type is 'sequence'.",
+        default_factory=lambda: "",
+    ),
+    "style": FieldSpec(
+        name="style",
+        value_type="string",
+        description="Optional custom style filename (e.g., 'dim_poison_white_walls') loaded from the level_styles/ directory.",
         default_factory=lambda: "",
     ),
     "hint": FieldSpec(
@@ -704,6 +710,7 @@ FIELD_ALIASES = {
     "can_be_pushed_by": "can_be_pushed_by_box",
     "fill_mode": "mode",
     "block": "blocks",
+    "level_style": "style",
 }
 
 

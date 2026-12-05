@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, EDIT_LEVEL_FILENAME
 from .geometry import has_target_spec, in_bounds, is_coord, is_valid_grid_spec, parse_grid_dims, to_coord
 from .level_schema import CONDITION_CHECKS, LEVEL_TYPES
-from .paths import ensure_external_level_dir, get_level_file_path
+from .paths import ensure_external_level_dir, get_level_file_path, get_level_style_path
 
 
 def _resolve_edit_path(filename: str | Path | None = None) -> Path:
@@ -176,6 +176,13 @@ def collect_validation_messages(level_data: dict) -> tuple[list[str], list[str]]
 
     if "gamemodes" in level_data and not isinstance(level_data["gamemodes"], (dict, list)):
         errors.append("Field 'gamemodes' must be an object (e.g., {'grab_boxes': true})")
+
+    style_ref = level_data.get("style", level_data.get("level_style"))
+    if style_ref is not None and not isinstance(style_ref, str):
+        errors.append("Field 'style' must be a string filename inside level_styles/")
+    elif isinstance(style_ref, str) and style_ref.strip():
+        if not get_level_style_path(style_ref.strip()).is_file():
+            warnings.append(f"Style file not found in level_styles/: '{style_ref.strip()}'")
 
     if "movable" in level_data:
         for i, item in enumerate(level_data["movable"]):

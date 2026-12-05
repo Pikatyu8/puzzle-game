@@ -1,5 +1,6 @@
 """Main game loop and CLI launcher."""
 
+from pathlib import Path
 import subprocess
 import sys
 
@@ -13,8 +14,6 @@ from .conditions import (
     get_condition_requirements,
 )
 from .config import (
-    COLOR_POISON,
-    COLOR_WALL,
     DEFAULT_GRID_COLS,
     DEFAULT_GRID_ROWS,
     EDIT_LEVEL_FILENAME,
@@ -26,8 +25,23 @@ from .config import (
 from .dev_tools import DevTools
 from .geometry import move_char_to_direction
 from .level_loader import calculate_target_pos, load_levels_from_file, process_level_data
+from .level_styles import (
+    LevelStyle,
+    StyleRenderPlan,
+    build_style_render_plan,
+    list_available_styles,
+    load_settings,
+    resolve_active_style,
+    save_settings,
+)
 from .movable import MovableManager, parse_movable_data
-from .paths import build_launch_command, get_app_version, get_external_root, get_level_file_path
+from .paths import (
+    build_launch_command,
+    ensure_external_level_styles_dir,
+    get_app_version,
+    get_external_root,
+    get_level_file_path,
+)
 from .renderer import (
     GridLayout,
     compute_grid_layout,
@@ -45,6 +59,98 @@ def _spawn_visual_editor(initial_file: str | None = None) -> None:
         print("[EDITOR] Opened Visual Level Editor window.")
     except Exception as exc:
         print(f"[ERROR] Failed to launch Visual Level Editor: {exc}")
+
+
+def _pick_local_style_file() -> str | None:
+    """Open the level_styles directory via file dialog (with console fallback) to choose a style."""
+    styles_dir = ensure_external_level_styles_dir()
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        chosen = filedialog.askopenfilename(
+            parent=root,
+            title="Select Local Level Style",
+            initialdir=str(styles_dir),
+            filetypes=[("JSON style files", "*.json"), ("All files", "*.*")],
+        )
+        root.destroy()
+
+        if not chosen:
+            return None
+
+        chosen_path = Path(chosen).resolve()
+        try:
+            if chosen_path.parent == styles_dir.resolve():
+                return chosen_path.name
+        except OSError:
+            pass
+        return str(chosen_path)
+    except Exception:
+        available = list_available_styles()
+        if not available:
+            print(f"[INFO] No .json styles found in {styles_dir}")
+            return None
+        print(f"\nAvailable styles in {styles_dir}:")
+        for idx, fname in enumerate(available, start=1):
+            print(f"  {idx}. {fname}")
+        choice = input("Select style number (Enter to cancel): ").strip()
+        if not choice:
+            return None
+        try:
+            picked_idx = int(choice) - 1
+            if 0 <= picked_idx < len(available):
+                return available[picked_idx]
+        except ValueError:
+            pass
+        return None
+
+
+def _run_global_settings_menu() -> None:
+    """Interactive CLI menu for Global Settings (level style permissions and local style)."""
+    settings = load_settings()
+    ensure_external_level_styles_dir()
+
+    while True:
+        allow_str = "ON" if settings.allow_level_styles else "OFF"
+        override_str = "ON" if settings.override_level_styles else "OFF"
+        local_str = settings.local_style if settings.local_style else "(none / default)"
+
+        print("\n" + "=" * 50)
+        print("         GLOBAL SETTINGS (LEVEL STYLES)")
+        print("=" * 50)
+        print(f"  1 - Allow level styles:                [{allow_str}]")
+        print(f"  2 - Override level styles with local:  [{override_str}]")
+        print(f"  3 - Select local style...              [{local_str}]")
+        print("  4 - Clear local style (reset to default)")
+        print("  0 - Back to main menu\n")
+
+        choice = input("Your choice: ").strip()
+        if choice == "1":
+            settings.allow_level_styles = not settings.allow_level_styles
+            save_settings(settings)
+        elif choice == "2":
+            settings.override_level_styles = not settings.override_level_styles
+            save_settings(settings)
+        elif choice == "3":
+            picked = _pick_local_style_file()
+            if picked is not None:
+                settings.local_style = picked
+                save_settings(settings)
+                print(f"[SETTINGS] Local style set to: {picked}")
+        elif choice == "4":
+            settings.local_style = ""
+            save_settings(settings)
+            print("[SETTINGS] Local style cleared.")
+        elif choice in ("0", "b", "back", ""):
+            return
 
 
 def run_game(
@@ -88,6 +194,8 @@ def run_game(
     show_requirements = True
     grab_enabled = False
     grab_dir: str | None = None
+    active_style: LevelStyle | None = None
+    style_plan: StyleRenderPlan | None = None
 
     movable_manager = MovableManager()
     state_manager = StateManager(max_history=UNDO_HISTORY_LIMIT)
@@ -105,6 +213,7 @@ def run_game(
         nonlocal level_conditions, condition_cells, poison_data, walls_data
         nonlocal level_requirements, global_requirements, show_requirements
         nonlocal movable_manager, grab_enabled, grab_dir
+        nonlocal active_style, style_plan
 
         lvl = levels[idx]
         cols, rows = lvl.get("grid", (DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS))
@@ -128,6 +237,14 @@ def run_game(
 
         poison_data = lvl.get("poison", [])[:]
         walls_data = lvl.get("walls", [])[:]
+
+        settings = load_settings()
+        active_style = resolve_active_style(lvl, settings)
+        style_plan = (
+            build_style_render_plan(active_style, walls_data, poison_data, cols, rows)
+            if active_style is not None
+            else None
+        )
 
         if "movable" in lvl:
             movable_manager = parse_movable_data(lvl.get("movable", []))
@@ -266,7 +383,6 @@ def run_game(
                 move_dir = move_char_to_direction(move)
                 assert move_dir is not None
 
-                # Step 2b: Grab adjacent box while Shift is held without taking a movement step
                 if grab_enabled and shift_held and grab_dir is None:
                     grabbed = movable_manager.try_grab(player_pos, move, walls_data, is_path_clear)
                     if grabbed is not None:
@@ -391,6 +507,8 @@ def run_game(
             show_dev_coords=dev_tools.show_coords,
             editor_mode=editor_mode,
             grabbing=(grab_dir is not None),
+            style=active_style,
+            style_plan=style_plan,
         )
 
         pygame.display.flip()
@@ -435,59 +553,68 @@ def main() -> None:
             sys.exit(1)
         return
 
-    print("\n" + "=" * 50)
-    print(f"          GRID PUZZLE GAME v{get_app_version()}")
-    print("=" * 50)
-    print("\nSelect mode:")
-    print(f"  1 - Load level_files/{MAIN_LEVELS_FILENAME} (main levels)")
-    print(f"  2 - Load level_files/{USER_LEVELS_FILENAME} (user levels)")
-    print("  3 - Editor playtest mode (level_files/edit_user_level.json)")
-    print("  4 - Visual Level Editor (separate window)\n")
+    ensure_external_level_styles_dir()
 
-    mode = input("Your choice (1/2/3/4): ").strip()
+    while True:
+        print("\n" + "=" * 50)
+        print(f"          GRID PUZZLE GAME v{get_app_version()}")
+        print("=" * 50)
+        print("\nSelect mode:")
+        print(f"  1 - Load level_files/{MAIN_LEVELS_FILENAME} (main levels)")
+        print(f"  2 - Load level_files/{USER_LEVELS_FILENAME} (user levels)")
+        print("  3 - Editor playtest mode (level_files/edit_user_level.json)")
+        print("  4 - Visual Level Editor (separate window)")
+        print("  5 - Global Settings (level styles)\n")
 
-    if mode == "4":
-        from .visual_editor import launch_visual_editor
+        mode = input("Your choice (1/2/3/4/5): ").strip()
 
-        launch_visual_editor()
-        return
+        if mode == "5":
+            _run_global_settings_menu()
+            continue
 
-    if mode == "3":
-        editor.print_editor_help()
-        levels = editor.reload_edit_level(process_level_data)
-        if levels:
-            run_game(levels, 0, hints_enabled=True, edit_mode_enabled=True)
+        if mode == "4":
+            from .visual_editor import launch_visual_editor
+
+            launch_visual_editor()
+            return
+
+        if mode == "3":
+            editor.print_editor_help()
+            levels = editor.reload_edit_level(process_level_data)
+            if levels:
+                run_game(levels, 0, hints_enabled=True, edit_mode_enabled=True)
+            else:
+                print("[ERROR] Could not start editor mode.")
+                sys.exit(1)
+            return
+
+        levels = None
+        if mode == "2":
+            user_path = get_level_file_path(USER_LEVELS_FILENAME, is_internal=False)
+            if user_path.exists():
+                levels = load_levels_from_file(USER_LEVELS_FILENAME, is_internal=False)
+            if not levels:
+                levels = load_levels_from_file(MAIN_LEVELS_FILENAME, is_internal=True)
         else:
-            print("[ERROR] Could not start editor mode.")
-            sys.exit(1)
-        return
-
-    levels = None
-    if mode == "2":
-        user_path = get_level_file_path(USER_LEVELS_FILENAME, is_internal=False)
-        if user_path.exists():
-            levels = load_levels_from_file(USER_LEVELS_FILENAME, is_internal=False)
-        if not levels:
             levels = load_levels_from_file(MAIN_LEVELS_FILENAME, is_internal=True)
-    else:
-        levels = load_levels_from_file(MAIN_LEVELS_FILENAME, is_internal=True)
 
-    if not levels:
-        print("[ERROR] No levels available.")
-        sys.exit(1)
+        if not levels:
+            print("[ERROR] No levels available.")
+            sys.exit(1)
 
-    hints = input("Enable hints? (y/n): ").strip().lower() in ("y", "yes")
-    print(f"\nLevels available: {len(levels)}")
-    for i, lvl in enumerate(levels):
-        print(f"  {i + 1}. {lvl.get('name', f'Level {i + 1}')}")
+        hints = input("Enable hints? (y/n): ").strip().lower() in ("y", "yes")
+        print(f"\nLevels available: {len(levels)}")
+        for i, lvl in enumerate(levels):
+            print(f"  {i + 1}. {lvl.get('name', f'Level {i + 1}')}")
 
-    try:
-        choice = input(f"\nSelect level (1-{len(levels)}): ").strip()
-        idx = int(choice) - 1 if choice else 0
-        clamped_idx = max(0, min(idx, len(levels) - 1))
-        run_game(levels, clamped_idx, hints_enabled=hints)
-    except ValueError:
-        run_game(levels, 0, hints_enabled=hints)
+        try:
+            choice = input(f"\nSelect level (1-{len(levels)}): ").strip()
+            idx = int(choice) - 1 if choice else 0
+            clamped_idx = max(0, min(idx, len(levels) - 1))
+            run_game(levels, clamped_idx, hints_enabled=hints)
+        except ValueError:
+            run_game(levels, 0, hints_enabled=hints)
+        return
 
 
 if __name__ == "__main__":

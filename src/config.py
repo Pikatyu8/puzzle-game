@@ -5,7 +5,9 @@ MAIN_LEVELS_FILENAME = "levels.json"
 USER_LEVELS_FILENAME = "user_levels.json"
 EDIT_LEVEL_FILENAME = "edit_user_level.json"
 VERSION_FILENAME = "version.txt"
-DEFAULT_APP_VERSION = "0.2.3"
+DEFAULT_APP_VERSION = "0.2.4"
+LEVEL_STYLES_DIR = "level_styles"
+SETTINGS_FILENAME = "settings.json"
 
 DEFAULT_GRID_COLS = 16
 DEFAULT_GRID_ROWS = 12

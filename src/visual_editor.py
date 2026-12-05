@@ -27,6 +27,7 @@ from .layout_sync import (
     set_cell_symbol,
 )
 from .level_loader import calculate_target_pos, process_level_data
+from .level_styles import build_style_render_plan, load_settings, resolve_active_style
 from .level_schema import (
     CONDITION_CHECKS,
     create_default_child_value,
@@ -2369,6 +2370,14 @@ class VisualLevelEditor:
             if start_pos is not None and not in_bounds(start_pos, cols, rows):
                 start_pos = None
 
+            settings = load_settings()
+            active_style = resolve_active_style(raw_level, settings)
+            style_plan = (
+                build_style_render_plan(active_style, walls_data, poison_data, cols, rows)
+                if active_style is not None
+                else None
+            )
+
             target_surface = pygame.Surface((layout.window_w, layout.window_h))
             game_surface = pygame.Surface((layout.grid_w + 1, layout.grid_h + 1))
 
@@ -2391,6 +2400,8 @@ class VisualLevelEditor:
                 show_dev_coords=False,
                 editor_mode=False,
                 panel_width=panel_width,
+                style=active_style,
+                style_plan=style_plan,
             )
 
             ppm_bytes = surface_to_ppm_bytes(target_surface)
