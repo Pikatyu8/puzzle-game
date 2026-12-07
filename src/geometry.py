@@ -354,18 +354,17 @@ def resolve_cell_selector(spec, grid_cols: int = 0, grid_rows: int = 0) -> list[
         return list(dict.fromkeys(collected))
 
     if isinstance(spec, dict):
+        cells: list[tuple[int, int]] = []
+
         if "from" in spec and "to" in spec:
             if is_coord(spec["from"]) and is_coord(spec["to"]):
-                return generate_rect_cells(spec["from"], spec["to"])
-            return []
+                cells.extend(generate_rect_cells(spec["from"], spec["to"]))
 
-        if "x" in spec and "y" in spec:
-            return [to_coord(spec)] if is_coord(spec) else []
+        if "x" in spec and "y" in spec and is_coord(spec):
+            cells.append(to_coord(spec))
 
         if "cell" in spec and is_coord(spec["cell"]):
-            return [to_coord(spec["cell"])]
-
-        cells: list[tuple[int, int]] = []
+            cells.append(to_coord(spec["cell"]))
 
         for c in spec.get("individual_cells", []) or []:
             coord = extract_cell_coord(c)
@@ -375,6 +374,21 @@ def resolve_cell_selector(spec, grid_cols: int = 0, grid_rows: int = 0) -> list[
         for area_key in ("area", "areas"):
             if area_key in spec and spec[area_key] is not None:
                 for start, end in extract_area_rects(spec[area_key]):
+                    cells.extend(generate_rect_cells(start, end))
+
+        for range_key in ("range", "ranges"):
+            raw_range = spec.get(range_key)
+            if raw_range is None:
+                continue
+            if (
+                isinstance(raw_range, (list, tuple))
+                and len(raw_range) == 2
+                and is_coord(raw_range[0])
+                and is_coord(raw_range[1])
+            ):
+                cells.extend(generate_rect_cells(raw_range[0], raw_range[1]))
+            else:
+                for start, end in extract_area_rects(raw_range):
                     cells.extend(generate_rect_cells(start, end))
 
         preset = spec.get("preset")

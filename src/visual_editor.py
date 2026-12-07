@@ -27,7 +27,6 @@ from .layout_sync import (
     set_cell_symbol,
 )
 from .level_loader import calculate_target_pos, process_level_data
-from .level_styles import build_style_render_plan, load_settings, resolve_active_style
 from .level_schema import (
     CONDITION_CHECKS,
     create_default_child_value,
@@ -43,6 +42,7 @@ from .level_schema import (
     resolve_node_spec,
     set_value_at_path,
 )
+from .level_styles import build_style_render_plan, load_settings, resolve_active_style
 from .movable import parse_movable_data
 from .paths import (
     build_launch_command,
@@ -52,6 +52,7 @@ from .paths import (
     get_level_file_path,
 )
 from .renderer import (
+    GridLayout,
     compute_preview_layout,
     ensure_font_init,
     render_level_to_surface,
@@ -198,7 +199,7 @@ class TreePopupWindow:
             return
         self.editor.refresh_tree_labels_for_path(self.tree, path, self.path_to_iid)
 
-    def select_and_reveal(self, target_path: tuple) -> bool:
+    def select_and_reveal(self, target_path: tuple, lift: bool = True) -> bool:
         if not self.is_alive() or not self.contains_path(target_path):
             return False
 
@@ -221,7 +222,8 @@ class TreePopupWindow:
         finally:
             self._suppress_select = False
 
-        self.win.lift()
+        if lift:
+            self.win.lift()
         return True
 
     def _on_select(self, _event) -> None:
@@ -332,6 +334,8 @@ class VisualLevelEditor:
         self._preview_photo: tk.PhotoImage | None = None
         self._preview_image_id: int | None = None
         self._preview_after_id: str | None = None
+        self._preview_layout: GridLayout | None = None
+        self._preview_level_title: str = ""
 
         self._configure_styles()
         self._build_ui()
@@ -713,6 +717,7 @@ class VisualLevelEditor:
         prev_lvl = self._get_active_level_index()
         self.selected_path = path
         self._update_right_panel(path)
+        self._sync_preview_pick_ui()
         self._schedule_preview_update()
         if self._get_active_level_index() != prev_lvl and self.left_mode == "layout":
             self.refresh_layout_view(update_ascii=True)
@@ -885,7 +890,7 @@ class VisualLevelEditor:
         if self.left_mode == "layout":
             self.refresh_layout_view(update_ascii=True)
 
-    def select_path(self, path: tuple) -> None:
+    def select_path(self, path: tuple, lift_popups: bool = False) -> None:
         prev_lvl = self._get_active_level_index()
         self.selected_path = path
         iid = self.path_to_iid.get(path)
@@ -893,7 +898,11 @@ class VisualLevelEditor:
             self.tree.selection_set(iid)
             self.tree.focus(iid)
             self.tree.see(iid)
+        for popup in self.popups:
+            if popup.is_alive() and popup.contains_path(path):
+                popup.select_and_reveal(path, lift=lift_popups)
         self._update_right_panel(path)
+        self._sync_preview_pick_ui()
         self._schedule_preview_update()
         if self._get_active_level_index() != prev_lvl and self.left_mode == "layout":
             self.refresh_layout_view(update_ascii=True)
@@ -1298,6 +1307,7 @@ class VisualLevelEditor:
     def _inspect_path_in_place(self, path: tuple) -> None:
         self.selected_path = path
         self._update_right_panel(path)
+        self._sync_preview_pick_ui()
         self._schedule_preview_update()
 
     # -------------------------------------------------------------------------
@@ -1313,6 +1323,7 @@ class VisualLevelEditor:
             prev_lvl = self._get_active_level_index()
             self.selected_path = path
             self._update_right_panel(path)
+            self._sync_preview_pick_ui()
             self._schedule_preview_update()
             if self._get_active_level_index() != prev_lvl and self.left_mode == "layout":
                 self.refresh_layout_view(update_ascii=True)
@@ -1436,7 +1447,14 @@ class VisualLevelEditor:
         self._refresh_node_label_in_place(path)
         self._schedule_preview_update()
 
-    def _apply_change(self, path: tuple, new_val: Any, extra_expand: tuple | None = None) -> None:
+    def _apply_change(
+        self,
+        path: tuple,
+        new_val: Any,
+        extra_expand: tuple | None = None,
+        focus_path: tuple | None = None,
+        lift_popups: bool = False,
+    ) -> None:
         """Apply structural/non-typing value change and refresh panels + preview."""
         if path and path[-1] == "use_global_fill" and isinstance(new_val, bool):
             self._apply_use_global_fill_toggle(path, new_val)
@@ -1447,7 +1465,7 @@ class VisualLevelEditor:
             expanded.add(extra_expand)
         set_value_at_path(self.data, path, new_val)
         self.refresh_tree(expand_paths=expanded)
-        self.select_path(path)
+        self.select_path(focus_path if focus_path is not None else path, lift_popups=lift_popups)
         self._schedule_preview_update()
 
     def _apply_use_global_fill_toggle(self, path: tuple, use_global: bool) -> None:
@@ -1502,6 +1520,7 @@ class VisualLevelEditor:
         key_b: str | int,
         is_dict_storage: bool,
         allow_clear: bool = True,
+        pick_target_path: tuple | None = None,
     ) -> None:
         """Shared inline 2-integer auto-saving editor used by coord, grid_size, and int_range."""
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
@@ -1590,6 +1609,17 @@ class VisualLevelEditor:
                 padx=8,
             ).pack(side=tk.LEFT)
 
+        if pick_target_path is not None:
+            tk.Button(
+                row,
+                text="Pick",
+                command=lambda p=pick_target_path: self.focus_target_path(p),
+                bg=self.ACCENT,
+                fg="#ffffff",
+                relief=tk.FLAT,
+                padx=8,
+            ).pack(side=tk.LEFT, padx=(6, 0))
+
         tk.Label(
             self.editor_box,
             textvariable=err_var,
@@ -1628,6 +1658,7 @@ class VisualLevelEditor:
             1,
             is_dict_storage=isinstance(val.get("from"), dict),
             allow_clear=True,
+            pick_target_path=path + ("from",),
         )
         self._build_pair_editor(
             path + ("to",),
@@ -1638,7 +1669,36 @@ class VisualLevelEditor:
             1,
             is_dict_storage=isinstance(val.get("to"), dict),
             allow_clear=True,
+            pick_target_path=path + ("to",),
         )
+
+        key = path[-1] if path and isinstance(path[-1], str) else ""
+        if key in ("crop", "crops", "area", "areas"):
+            multi_row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
+            multi_row.pack(fill=tk.X, pady=(4, 2))
+            tk.Button(
+                multi_row,
+                text="+ Add Another Range",
+                command=lambda p=path: self._convert_rect_to_list(p, add_cell=False),
+                bg=self.ACCENT,
+                fg="#ffffff",
+                relief=tk.FLAT,
+                padx=8,
+                pady=3,
+                font=("Segoe UI", 9),
+            ).pack(side=tk.LEFT)
+            if key in ("crop", "crops"):
+                tk.Button(
+                    multi_row,
+                    text="+ Add Cell",
+                    command=lambda p=path: self._convert_rect_to_list(p, add_cell=True),
+                    bg="#3e3e42",
+                    fg=self.FG_TEXT,
+                    relief=tk.FLAT,
+                    padx=8,
+                    pady=3,
+                    font=("Segoe UI", 9),
+                ).pack(side=tk.LEFT, padx=(6, 0))
 
     def _build_scalar_editor(self, path: tuple, val: Any, spec) -> None:
         row = tk.Frame(self.editor_box, bg=self.BG_PANEL)
@@ -1829,6 +1889,43 @@ class VisualLevelEditor:
                 relief=tk.FLAT,
                 padx=8,
             ).pack(side=tk.LEFT, padx=(6, 0))
+        elif key in ("crop", "crops"):
+            tk.Button(
+                row,
+                text="+ Add Range",
+                command=lambda: self._append_list_item(
+                    path, {"from": [None, None], "to": [None, None]}
+                ),
+                bg=self.ACCENT,
+                fg="#ffffff",
+                relief=tk.FLAT,
+                padx=10,
+            ).pack(side=tk.LEFT)
+            tk.Button(
+                row,
+                text="+ Add Cell",
+                command=lambda: self._append_list_item(path, [None, None]),
+                bg="#3e3e42",
+                fg=self.FG_TEXT,
+                relief=tk.FLAT,
+                padx=10,
+            ).pack(side=tk.LEFT, padx=(6, 0))
+        elif key in ("area", "areas"):
+            in_barrier = is_barrier_tree_path(path)
+            tk.Button(
+                row,
+                text="+ Add Range",
+                command=lambda: self._append_list_item(
+                    path,
+                    {"from": [None, None], "to": [None, None], "use_global_fill": True}
+                    if in_barrier
+                    else {"from": [None, None], "to": [None, None]},
+                ),
+                bg=self.ACCENT,
+                fg="#ffffff",
+                relief=tk.FLAT,
+                padx=10,
+            ).pack(side=tk.LEFT)
         else:
             tk.Button(
                 row,
@@ -1883,6 +1980,7 @@ class VisualLevelEditor:
             return
         self.selected_path = path
         self._update_right_panel(path)
+        self._sync_preview_pick_ui()
         self._schedule_preview_update()
 
         menu = self.build_context_menu(path, in_popup=None)
@@ -1942,6 +2040,20 @@ class VisualLevelEditor:
             )
             menu.add_separator()
 
+        if isinstance(val, dict) and "from" in val and "to" in val:
+            key = path[-1] if path and isinstance(path[-1], str) else ""
+            if key in ("crop", "crops", "area", "areas"):
+                menu.add_command(
+                    label="Convert to multi-range list (+ Add Range)",
+                    command=lambda p=path: self._convert_rect_to_list(p, add_cell=False),
+                )
+                if key in ("crop", "crops"):
+                    menu.add_command(
+                        label="Convert to list (+ Add Cell)",
+                        command=lambda p=path: self._convert_rect_to_list(p, add_cell=True),
+                    )
+                menu.add_separator()
+
         if isinstance(val, list):
             key = path[-1] if path and isinstance(path[-1], str) else ""
             if key in ("conditions", "items"):
@@ -1952,6 +2064,17 @@ class VisualLevelEditor:
                         command=lambda c=chk: self._append_list_item(path, create_empty_condition(c)),
                     )
                 menu.add_cascade(label="Add condition", menu=add_sub)
+            elif key in ("crop", "crops"):
+                menu.add_command(
+                    label="Add range ({from, to})",
+                    command=lambda: self._append_list_item(
+                        path, {"from": [None, None], "to": [None, None]}
+                    ),
+                )
+                menu.add_command(
+                    label="Add single cell ([x, y])",
+                    command=lambda: self._append_list_item(path, [None, None]),
+                )
             elif spec.value_type == "coord":
                 menu.add_command(label="Set [0, 0]", command=lambda: self._apply_change(path, [0, 0]))
                 menu.add_command(label="Clear coordinate", command=lambda: self._apply_change(path, [None, None]))
@@ -2012,6 +2135,30 @@ class VisualLevelEditor:
     # -------------------------------------------------------------------------
     # Data mutation helpers
     # -------------------------------------------------------------------------
+
+    def _convert_rect_to_list(self, path: tuple, add_cell: bool = False) -> None:
+        val = get_value_at_path(self.data, path)
+        if not isinstance(val, dict):
+            return
+        in_barrier = is_barrier_tree_path(path) and path[-1] in ("area", "areas")
+        new_item: Any
+        if add_cell:
+            new_item = [None, None]
+        elif in_barrier:
+            new_item = {"from": [None, None], "to": [None, None], "use_global_fill": True}
+        else:
+            new_item = {"from": [None, None], "to": [None, None]}
+
+        new_list = [copy.deepcopy(val), new_item]
+        expanded = self._collect_expanded_paths()
+        expanded.add(path)
+        new_item_path = path + (1,)
+        expanded.add(new_item_path)
+        set_value_at_path(self.data, path, new_list)
+        self.refresh_tree(expand_paths=expanded)
+        select_target = new_item_path if add_cell else new_item_path + ("from",)
+        self.select_path(select_target)
+        self._schedule_preview_update()
 
     def _apply_condition_check_template(self, cond_path: tuple, check_type: str) -> None:
         current = get_value_at_path(self.data, cond_path)
@@ -2167,7 +2314,7 @@ class VisualLevelEditor:
             self._schedule_preview_update()
 
     # -------------------------------------------------------------------------
-    # Fast Preview window (bottom-right, 1/2 screen resolution, pinned on top)
+    # Fast Preview window (click-to-fill coordinates & live rendering)
     # -------------------------------------------------------------------------
 
     def _get_active_level_index(self) -> int:
@@ -2179,6 +2326,113 @@ class VisualLevelEditor:
 
     def _is_preview_open(self) -> bool:
         return self.preview_win is not None and self.preview_win.winfo_exists()
+
+    def _resolve_preview_pick_target(self, path: tuple[Any, ...]) -> tuple[str, tuple, str] | None:
+        """
+        Determine whether clicking a cell in Fast Preview can input coordinates for path.
+
+        Returns (mode, target_path, prompt_hint) or None if the node is not coordinate-pickable.
+        """
+        if len(path) == 0 or not self.data:
+            return None
+
+        val = get_value_at_path(self.data, path)
+        spec = resolve_node_spec(self.data, path)
+
+        if spec.value_type == "coord":
+            label = ".".join(str(p) for p in path[1:]) or "coord"
+            return ("set_coord", path, f"Click grid to set {label} [x, y]")
+
+        if isinstance(val, dict) and "cell" in val and "use_global_fill" in val:
+            label = ".".join(str(p) for p in path[1:]) or "cell"
+            return ("set_coord", path + ("cell",), f"Click grid to set {label}.cell [x, y]")
+
+        last_part = path[-1]
+        if len(path) >= 2 and isinstance(last_part, int):
+            parent_spec = resolve_node_spec(self.data, path[:-1])
+            if parent_spec.value_type == "coord":
+                label = ".".join(str(p) for p in path[1:-1]) or "coord"
+                return ("set_coord", path[:-1], f"Click grid to set {label} [x, y]")
+
+        if isinstance(val, list) and isinstance(last_part, str):
+            if last_part == "individual_cells" or (last_part == "cells" and not is_coord(val)):
+                return ("append_coord", path, f"Click grid to add cell to {last_part}")
+
+        return None
+
+    def _sync_preview_pick_ui(self) -> None:
+        """Update Fast Preview cursor and status banner to reflect active click-to-fill target."""
+        if not self._is_preview_open():
+            return
+        pick_info = self._resolve_preview_pick_target(self.selected_path)
+        if self.preview_canvas is not None:
+            self.preview_canvas.configure(cursor="crosshair" if pick_info is not None else "")
+        title = self._preview_level_title or "Live Preview"
+        if pick_info is not None:
+            self.preview_status_var.set(f"{title} — {pick_info[2]}")
+        elif self._preview_level_title:
+            self.preview_status_var.set(f"{self._preview_level_title} — Live Preview (No Player)")
+
+    def _on_preview_canvas_click(self, event) -> None:
+        """Fill or append grid cell coordinates when clicking inside Fast Preview."""
+        layout = self._preview_layout
+        if layout is None or not self.data:
+            return
+
+        rel_x = event.x - layout.offset_x
+        rel_y = event.y - layout.offset_y
+        if rel_x < 0 or rel_y < 0:
+            return
+
+        gx = int(rel_x // layout.cell_size)
+        gy = int(rel_y // layout.cell_size)
+        if not (0 <= gx < layout.grid_cols and 0 <= gy < layout.grid_rows):
+            return
+
+        pick_info = self._resolve_preview_pick_target(self.selected_path)
+        if pick_info is None:
+            return
+
+        mode, target_path, _prompt = pick_info
+        if mode == "set_coord":
+            curr_val = get_value_at_path(self.data, target_path)
+            new_coord: Any = {"x": gx, "y": gy} if isinstance(curr_val, dict) else [gx, gy]
+            self._apply_change(
+                target_path,
+                new_coord,
+                focus_path=self.selected_path,
+                lift_popups=False,
+            )
+            self.status_var.set(f"Picked [{gx}, {gy}] -> {self.format_path_breadcrumb(target_path)}")
+        elif mode == "append_coord":
+            target_list = get_value_at_path(self.data, target_path)
+            if not isinstance(target_list, list):
+                return
+            pos = (gx, gy)
+            already_exists = any(
+                (is_coord(item) and to_coord(item) == pos)
+                or (
+                    isinstance(item, dict)
+                    and is_coord(item.get("cell"))
+                    and to_coord(item["cell"]) == pos
+                )
+                for item in target_list
+            )
+            if already_exists:
+                self.status_var.set(f"Cell [{gx}, {gy}] is already in {target_path[-1]}")
+                return
+            new_entry: Any = (
+                create_empty_barrier_cell_item(pos)
+                if is_barrier_tree_path(target_path)
+                else [gx, gy]
+            )
+            expanded = self._collect_expanded_paths()
+            expanded.add(target_path)
+            target_list.append(new_entry)
+            self.refresh_tree(expand_paths=expanded)
+            self.select_path(target_path, lift_popups=False)
+            self._schedule_preview_update()
+            self.status_var.set(f"Added [{gx}, {gy}] -> {self.format_path_breadcrumb(target_path)}")
 
     def toggle_fast_preview(self) -> None:
         if self._is_preview_open():
@@ -2237,6 +2491,7 @@ class VisualLevelEditor:
         self._preview_image_id = None
         self.preview_canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.preview_canvas.bind("<Configure>", lambda _e: self._schedule_preview_update(delay_ms=50))
+        self.preview_canvas.bind("<Button-1>", self._on_preview_canvas_click)
 
         self.preview_win = win
         self._sync_preview_buttons()
@@ -2261,6 +2516,8 @@ class VisualLevelEditor:
         self.preview_hints_btn = None
         self._preview_photo = None
         self._preview_image_id = None
+        self._preview_layout = None
+        self._preview_level_title = ""
         self._sync_preview_buttons()
 
     def _sync_preview_buttons(self) -> None:
@@ -2312,6 +2569,8 @@ class VisualLevelEditor:
         if not self.data:
             preview_canvas.delete("all")
             self._preview_image_id = None
+            self._preview_layout = None
+            self._preview_level_title = ""
             self.preview_status_var.set("No level data")
             return
 
@@ -2364,6 +2623,7 @@ class VisualLevelEditor:
                 else 0
             )
             layout = compute_preview_layout(cols, rows, canvas_w, canvas_h, panel_width=panel_width)
+            self._preview_layout = layout
 
             raw_start = processed.get("start")
             start_pos = to_coord(raw_start) if is_coord(raw_start) else None
@@ -2415,7 +2675,8 @@ class VisualLevelEditor:
             preview_canvas.update_idletasks()
 
             lvl_name = raw_level.get("name") or f"Level {idx + 1}"
-            self.preview_status_var.set(f"{lvl_name} ({cols}x{rows}) — Live Preview (No Player)")
+            self._preview_level_title = f"{lvl_name} ({cols}x{rows})"
+            self._sync_preview_pick_ui()
         except Exception as exc:
             self.preview_status_var.set(f"Preview error: {exc}")
             print(f"[PREVIEW ERROR] {exc}")

@@ -70,12 +70,25 @@ class BarrierParser:
         )
 
     @classmethod
-    def parse_list(cls, items: list, default_type: str = "both") -> list[Barrier]:
+    def parse_list(
+        cls,
+        items: list,
+        default_type: str = "both",
+        grid_cols: int = 0,
+        grid_rows: int = 0,
+    ) -> list[Barrier]:
         """Parse a mixed list of new and legacy barrier items."""
         parsed: list[Barrier] = []
         for item in items:
             if cls.is_new_format(item):
-                parsed.extend(cls.parse_item(item, default_type=default_type))
+                parsed.extend(
+                    cls.parse_item(
+                        item,
+                        default_type=default_type,
+                        grid_cols=grid_cols,
+                        grid_rows=grid_rows,
+                    )
+                )
             else:
                 parsed.extend(cls.parse_legacy_item(item))
         return parsed
@@ -85,12 +98,14 @@ class BarrierParser:
         cls,
         except_list: list,
         default_type: str,
+        grid_cols: int = 0,
+        grid_rows: int = 0,
     ) -> set[tuple[tuple[int, int], str]]:
         """Build a set of (cell, side) pairs excluded from barrier generation."""
         except_set: set[tuple[tuple[int, int], str]] = set()
         for exc in except_list:
             if isinstance(exc, dict) and cls.is_new_format(exc):
-                for barrier in cls.parse_item(exc, default_type):
+                for barrier in cls.parse_item(exc, default_type, grid_cols=grid_cols, grid_rows=grid_rows):
                     except_set.add((barrier.pos, barrier.side))
             elif isinstance(exc, list):
                 if is_coord(exc):
@@ -144,6 +159,8 @@ class BarrierParser:
         b_type: str,
         box_type: str,
         except_set: set[tuple[tuple[int, int], str]],
+        grid_cols: int = 0,
+        grid_rows: int = 0,
     ) -> list[Barrier]:
         """Parse {'individual_cells', 'area', 'crop', 'preset'} with per-cell/area use_global_fill."""
         edge_map: dict[tuple[tuple[int, int], str], Barrier] = {}
@@ -151,12 +168,12 @@ class BarrierParser:
         crop_cells: set[tuple[int, int]] = set()
         for crop_key in ("crop", "crops"):
             if crop_key in cells_dict and cells_dict[crop_key] is not None:
-                crop_cells.update(resolve_cell_selector(cells_dict[crop_key]))
+                crop_cells.update(resolve_cell_selector(cells_dict[crop_key], grid_cols, grid_rows))
 
         # 1. Named presets (global rules)
         preset = cells_dict.get("preset")
         if isinstance(preset, str) and preset:
-            for cell in resolve_named_cells(preset, 0, 0):
+            for cell in resolve_named_cells(preset, grid_cols, grid_rows):
                 if cell not in crop_cells:
                     for side in sides:
                         if (cell, side) not in except_set:
@@ -227,7 +244,13 @@ class BarrierParser:
         return list(edge_map.values())
 
     @classmethod
-    def parse_item(cls, item: dict, default_type: str = "both") -> list[Barrier]:
+    def parse_item(
+        cls,
+        item: dict,
+        default_type: str = "both",
+        grid_cols: int = 0,
+        grid_rows: int = 0,
+    ) -> list[Barrier]:
         """Parse a single dictionary-format barrier specification."""
         if not isinstance(item, dict):
             return []
@@ -239,12 +262,24 @@ class BarrierParser:
         box_type = cls.normalize_barrier_type(raw_box_type, default_type="both", allow_none=True)
         mode = item.get("fill_mode", item.get("mode", "fill")) or "fill"
         sides = parse_sides(item["sides"], default_all=False) if "sides" in item else list(ALL_SIDES)
-        except_set = cls._collect_except_edges(item.get("except", []) or [], b_type)
+        except_set = cls._collect_except_edges(
+            item.get("except", []) or [],
+            b_type,
+            grid_cols=grid_cols,
+            grid_rows=grid_rows,
+        )
 
         if "cells" in item and isinstance(item["cells"], dict):
             barriers.extend(
                 cls._parse_structured_cells(
-                    item["cells"], mode, sides, b_type, box_type, except_set
+                    item["cells"],
+                    mode,
+                    sides,
+                    b_type,
+                    box_type,
+                    except_set,
+                    grid_cols=grid_cols,
+                    grid_rows=grid_rows,
                 )
             )
 

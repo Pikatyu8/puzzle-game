@@ -258,7 +258,14 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     "level": FieldSpec(
         name="level",
         value_type="dict",
-        description="A single puzzle level definition containing grid dimensions, start position, barriers, movables, and win conditions.",
+        description=(
+            "A single puzzle level definition containing grid dimensions, start position, barriers, movables, and win conditions.\n\n"
+            "Editor QoL (Fast Preview click-to-fill):\n"
+            "  • Open 'Fast Preview' and select any coordinate field (start, from, to, cell, or an item in individual_cells), "
+            "then click any cell on the preview grid to fill its [x, y] coordinates automatically.\n"
+            "  • For rectangles (area / crop): select 'from' -> click a cell, then select 'to' -> click a cell.\n"
+            "  • Select an 'individual_cells' list and click cells on the preview grid to append them one by one."
+        ),
         optional_children=("name", "type", "style", "grid", "start", "gamemodes", "ans", "conditions", "movable", "walls", "poison", "hint", "layout"),
     ),
     "name": FieldSpec(
@@ -406,8 +413,12 @@ FIELD_SPECS: dict[str, FieldSpec] = {
     "crop": FieldSpec(
         name="crop",
         value_type="rect",
-        description="Rectangular region (or list/nested selector) subtracted from the cells selected by individual_cells/area/preset.",
-        optional_children=("from", "to", "individual_cells", "area"),
+        description=(
+            "Region(s) subtracted from the cells selected by individual_cells/area/preset.\n"
+            "Supports a single {from, to} rect, a list of multiple {from, to} ranges and [x, y] cells, "
+            "or a nested selector {individual_cells, area, preset, crop}."
+        ),
+        optional_children=("from", "to", "individual_cells", "area", "preset", "crop"),
         default_factory=lambda: {"from": [None, None], "to": [None, None]},
     ),
     "crops": FieldSpec(
@@ -823,6 +834,13 @@ def resolve_node_spec(root: Any, path: tuple) -> FieldSpec:
                 )
             return FIELD_SPECS["area"]
         if parent_key in ("crop", "crops"):
+            if isinstance(curr_val, list):
+                return FieldSpec(
+                    name=f"[{last}]",
+                    value_type="coord",
+                    description="Single cell coordinate [x, y] subtracted from the selection.",
+                    default_factory=lambda: [0, 0],
+                )
             return FIELD_SPECS["crop"]
         if parent_key == "steps":
             return FieldSpec(
@@ -879,13 +897,21 @@ def resolve_node_spec(root: Any, path: tuple) -> FieldSpec:
             base_children=("from", "to"),
         )
 
-    if key == "crop" and isinstance(curr_val, dict) and not ("from" in curr_val and "to" in curr_val):
-        return FieldSpec(
-            name="crop",
-            value_type="dict",
-            description="Nested selector subtracted from the selected cells.",
-            optional_children=("individual_cells", "area"),
-        )
+    if key in ("crop", "crops"):
+        if isinstance(curr_val, list):
+            return FieldSpec(
+                name=key,
+                value_type="list",
+                description="List of crop ranges ({from, to}) and/or individual [x, y] cells subtracted from the selection.",
+                default_factory=list,
+            )
+        if isinstance(curr_val, dict) and not ("from" in curr_val and "to" in curr_val):
+            return FieldSpec(
+                name=key,
+                value_type="dict",
+                description="Nested selector subtracted from the selected cells.",
+                optional_children=("individual_cells", "area", "preset", "crop"),
+            )
 
     if key == "mode":
         if in_barrier or (isinstance(parent_val, dict) and ("blocks" in parent_val or "box_blocks" in parent_val or "sides" in parent_val)):

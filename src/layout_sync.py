@@ -196,7 +196,7 @@ def inspect_level_data(
         for idx, item in enumerate(items):
             if not isinstance(item, (dict, list)):
                 continue
-            parsed = BarrierParser.parse_list([item])
+            parsed = BarrierParser.parse_list([item], grid_cols=cols, grid_rows=rows)
             pos_sides: dict[tuple[int, int], set[str]] = {}
             for b in parsed:
                 pos_sides.setdefault(b.pos, set()).add(b.side)
@@ -372,6 +372,8 @@ def _add_pos_to_cells_dict(item: dict, pos: tuple[int, int], as_barrier_cell: bo
         crop["individual_cells"] = [
             c for c in crop["individual_cells"] if extract_cell_coord(c) != pos
         ]
+    elif isinstance(crop, list):
+        cells_val["crop"] = [c for c in crop if extract_cell_coord(c) != pos]
 
 
 def _remove_entry_at_pos(level_data: dict, entry: CellEntityRef, pos: tuple[int, int], cols: int, rows: int) -> None:
@@ -757,14 +759,11 @@ def _resolve_selector_subpath(
     if head in ("area", "areas", "crop", "crops"):
         sub_val = selector_dict.get(head)
         if isinstance(sub_val, dict):
-            if "from" in sub_val or "to" in sub_val:
-                if len(sub_rel) >= 2 and sub_rel[1] in ("from", "to"):
-                    corner = sub_val.get(sub_rel[1])
-                    return [to_coord(corner)] if is_coord(corner) else []
-                f_val, t_val = sub_val.get("from"), sub_val.get("to")
-                if is_coord(f_val) and is_coord(t_val):
-                    return generate_rect_cells(f_val, t_val)
-                return []
+            if len(sub_rel) == 1:
+                return resolve_cell_selector(sub_val, cols, rows)
+            if sub_rel[1] in ("from", "to"):
+                corner = sub_val.get(sub_rel[1])
+                return [to_coord(corner)] if is_coord(corner) else []
             return _resolve_selector_subpath(sub_val, sub_rel[1:], cols, rows)
         if isinstance(sub_val, list):
             if len(sub_rel) >= 2 and isinstance(sub_rel[1], int):
@@ -849,7 +848,7 @@ def resolve_highlighted_cells_for_path(
         if not isinstance(items, list):
             return []
         if len(rel) == 1:
-            return list(dict.fromkeys(b.pos for b in BarrierParser.parse_list(items)))
+            return list(dict.fromkeys(b.pos for b in BarrierParser.parse_list(items, grid_cols=cols, grid_rows=rows)))
         if isinstance(rel[1], int) and 0 <= rel[1] < len(items):
             item = items[rel[1]]
             if (
@@ -859,7 +858,7 @@ def resolve_highlighted_cells_for_path(
                 and isinstance(item.get("cells"), dict)
             ):
                 return _resolve_selector_subpath(item["cells"], rel[3:], cols, rows)
-            return list(dict.fromkeys(b.pos for b in BarrierParser.parse_list([item])))
+            return list(dict.fromkeys(b.pos for b in BarrierParser.parse_list([item], grid_cols=cols, grid_rows=rows)))
         return []
 
     if top == "movable":

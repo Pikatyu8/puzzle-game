@@ -130,9 +130,15 @@ def process_level_data(data: list[dict]) -> list[dict]:
             for cond in lvl["conditions"]:
                 _normalize_condition_targets(cond)
 
+        grid_val = lvl.get("grid")
+        g_cols, g_rows = (
+            grid_val
+            if isinstance(grid_val, tuple) and len(grid_val) == 2
+            else (DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS)
+        )
         for key in ("poison", "walls"):
             if key in lvl:
-                lvl[key] = BarrierParser.parse_list(lvl[key])
+                lvl[key] = BarrierParser.parse_list(lvl[key], grid_cols=g_cols, grid_rows=g_rows)
 
     return data
 
